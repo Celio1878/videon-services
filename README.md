@@ -14,11 +14,29 @@
 cp .env.example .env
 uv sync --extra dev
 uv run alembic upgrade head
-uv run videon doctor
+uv run videon doctor --json
 uv run videon serve
 ```
 
-Optional local GPU/AI extras:
+Optional local GPU/AI extras or Docker:
 ```bash
 uv sync --extra dev --extra ai
+# OR with Docker + NVIDIA GPU + FFmpeg included:
+VIDEON_RECORDINGS_HOST_DIR=/path/to/recordings docker compose up --build
 ```
+
+## How to Use
+1. **Configure Allowlisted Media Roots:** Set `VIDEON_MEDIA_ROOTS` in `.env` to your OBS/recordings folders (read strictly read-only).
+2. **Record `1080p` Multi-Track Footage:** In OBS Studio, record `1920x1080 @ 60fps` MKV with Track 1 = Mic, Track 2 = Game/Desktop, Track 3 = BGM.
+3. **Open the Browser Studio:** Launch `https://aldeon.app/videon/studio` (or `http://localhost:5173/videon/studio` locally).
+4. **Create Project & Run AI Director:** Pick `gaming`, `code-screen`, `talking-head`, or `idea-pitch`, scan your `1080p` clips, run FFT audio sync, and execute the AI Director rough cut.
+5. **Refine & Export `1440p 60fps` + NLE:** Cut words in the interactive transcript, adjust `9:16` Shorts & audio/LUT/caption settings, and export `longform_1440p60.mp4`, `shorts_9x16_60fps/`, `project.otio`, `project.fcpxml` (enable Linux `DNxHR + PCM` mezzanine if finishing in DaVinci Resolve Free on Linux), and `project.mlt`.
+
+## CLI Maintenance
+```bash
+uv run videon backup --dest ./backups
+uv run videon restore ./backups/<file>.db
+uv run videon prune-cache --max-gb 20
+```
+
+See the full walkthrough in [`aldeon/docs/videon/USER_GUIDE.md`](../../docs/videon/USER_GUIDE.md).
