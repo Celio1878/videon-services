@@ -24,6 +24,9 @@ class ReadyResponse(BaseModel):
     capabilities: dict[str, bool]
     scratch: dict[str, Any]
     lan_mode: bool
+    supported_archetypes: list[str] = Field(default_factory=list)
+    supported_luts: list[str] = Field(default_factory=list)
+    default_resolution: str = "1080p60"
 
 
 class ProjectCreateRequest(BaseModel):
@@ -89,6 +92,19 @@ class ExportArtifactListResponse(BaseModel):
     project_id: str
     delivery_dir: str
     artifacts: list[ExportArtifactItem]
+
+
+class ExportDirectoryItem(BaseModel):
+    name: str
+    path: str
+
+
+class ExportDirectoryBrowseResponse(BaseModel):
+    default_export_dir: str
+    allowed_roots: list[str]
+    current_dir: str | None = None
+    parent_dir: str | None = None
+    subdirectories: list[ExportDirectoryItem] = Field(default_factory=list)
 
 
 class SyncRequest(BaseModel):

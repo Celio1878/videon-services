@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+import shutil
 import tempfile
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -31,14 +33,22 @@ from app.extras.enhancers import (
     run_webcam_matting_stage,
     synthesize_adr_voiceover_stage,
 )
-from app.graphics.renderer import build_ass_subtitles, render_overlay_card_assets
+from app.graphics.renderer import (
+    build_ass_subtitles,
+    remap_cues_to_clips,
+    render_overlay_card_assets,
+    slice_cues_for_window,
+)
 from app.ingest.proxy import ScratchCacheManager, generate_scrub_proxy_and_waveform
 from app.ingest.scanner import scan_media_assets
 from app.ingest.sync import compute_audio_lag_ms, extract_mono_wav_for_sync, read_mono_wav_float32
+from app.jobs.queue import JobCancelledError
 from app.models.dto import (
     DirectRequest,
     ExportArtifactItem,
     ExportArtifactListResponse,
+    ExportDirectoryBrowseResponse,
+    ExportDirectoryItem,
     ExportRequest,
     JobResponse,
     MediaAssetResponse,
@@ -442,6 +452,9 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
     job = queue.create_job(project_id, "direct")
 
     async def _execute() -> dict[str, Any]:
+        if queue.is_cancelled(job.id):
+            raise JobCancelledError()
+        await queue.start_stage(job.id, stage_name="stt_bilingual", progress_pct=10.0, vram_used_gb=1.4)
         async with vram.stage("stt_bilingual", estimated_vram_gb=1.4, unload_cb=stt_provider.unload):
             stt_res = await stt_provider.transcribe(
                 primary_source_path,
@@ -456,6 +469,9 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
                 output={"words": len(stt_res.words), "language": stt_res.language},
             )
 
+        if queue.is_cancelled(job.id):
+            raise JobCancelledError()
+        await queue.start_stage(job.id, stage_name="vision_roi", progress_pct=40.0, vram_used_gb=1.0)
         async with vram.stage("vision_roi", estimated_vram_gb=1.0, unload_cb=vision_analyzer.unload):
             vision_by_asset_id: dict[str, Any] = {}
             if archetype_val == "gym-workout":
@@ -484,6 +500,9 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
                     output={"shots": len(vision_res.shot_boundaries_ms)},
                 )
 
+        if queue.is_cancelled(job.id):
+            raise JobCancelledError()
+        await queue.start_stage(job.id, stage_name="ollama_director", progress_pct=65.0, vram_used_gb=5.8)
         transcript_text = " ".join(w.text for w in stt_res.words)
         if archetype_val == "gym-workout" and not transcript_text.strip():
             total_sets = sum(len(v.active_sets) for v in vision_by_asset_id.values())
@@ -503,6 +522,9 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
                 output={"chapters": len(plan.chapters), "shorts": len(plan.shorts)},
             )
 
+        if queue.is_cancelled(job.id):
+            raise JobCancelledError()
+        await queue.start_stage(job.id, stage_name="rough_cut", progress_pct=90.0, vram_used_gb=0.0)
         with Session(request.app.state.engine) as session:
             fresh_proj = session.get(Project, project_id)
             assert fresh_proj is not None
@@ -516,6 +538,13 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
                 plan=plan,
                 vision_by_asset_id=vision_by_asset_id or None,
             )
+        await queue.record_stage(
+            job.id,
+            stage_name="rough_cut",
+            progress_pct=98.0,
+            vram_used_gb=0.0,
+            output={"revision_id": rev.id},
+        )
         return {"revision_id": rev.id, "peak_vram_gb": vram.peak_vram_gb, "metadata": meta}
 
     completed = await queue.run_job(job.id, _execute)
@@ -647,16 +676,21 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
         assert rev is not None
         assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
         assets_by_id = {a.id: a for a in assets}
-        video_assets = [a for a in assets if a.role != "bgm"] or assets
+        video_assets = [a for a in assets if a.role != "bgm"]
+        if not video_assets:
+            raise HTTPException(status_code=400, detail="Scan at least one video asset before exporting")
         primary_asset = next((a for a in video_assets if a.role in ("main", "screen")), video_assets[0])
         bgm_asset = next((a for a in assets if a.role == "bgm"), None)
         audio_tracks = list(
             session.exec(select(AudioStream).where(AudioStream.media_asset_id == primary_asset.id)).all()
         )
         asset_has_audio: dict[str, bool] = {}
+        asset_audio_track_counts: dict[str, int] = {}
         for a in video_assets:
             a_streams = list(session.exec(select(AudioStream).where(AudioStream.media_asset_id == a.id)).all())
-            asset_has_audio[a.id] = len(a_streams) > 0 or a.duration_ms == 0
+            a_has = len(a_streams) > 0 or a.duration_ms == 0
+            asset_has_audio[a.id] = a_has
+            asset_audio_track_counts[a.id] = len(a_streams) if len(a_streams) > 0 else (1 if a_has else 0)
         # Note: FakeMediaRunner tests scan synthetic files without AudioStream rows.
         has_audio = asset_has_audio.get(primary_asset.id, False)
         audio_track_count = max(len(audio_tracks), 1 if has_audio else 0)
@@ -665,6 +699,8 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 select(TimelineClip).where(TimelineClip.revision_id == rev.id, TimelineClip.enabled == True)  # noqa: E712
             ).all()
         )
+        if not any(c.source_out_ms > c.source_in_ms for c in clips):
+            raise HTTPException(status_code=400, detail="Timeline has no enabled clips to export")
         overlays = list(session.exec(select(OverlayElement).where(OverlayElement.revision_id == rev.id)).all())
         cues = list(session.exec(select(CaptionCue).where(CaptionCue.project_id == project_id)).all())
         shorts = list(
@@ -675,11 +711,42 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
         post_cfg = PostProdUpdateRequest.model_validate(json.loads(proj.postprod_config_json or "{}"))
         session.expunge_all()
 
-    delivery_dir = (Path(payload.output_dir) if payload.output_dir else settings.export_dir / project_id).resolve()
+    default_delivery_dir = (settings.export_dir / project_id).resolve()
+    pre_existing_relpaths: set[str] = set()
+    if payload.output_dir:
+        delivery_dir = _validate_export_dir(payload.output_dir, settings)
+        if delivery_dir != default_delivery_dir and delivery_dir.exists() and delivery_dir.is_dir():
+            pre_existing_relpaths = {
+                p.relative_to(delivery_dir).as_posix()
+                for p in delivery_dir.rglob("*")
+                if p.is_file() and p.name != "manifest.sha256.json"
+            }
+    else:
+        delivery_dir = default_delivery_dir
+        if delivery_dir.exists():
+            for child in list(delivery_dir.iterdir()):
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
     delivery_dir.mkdir(parents=True, exist_ok=True)
     job = queue.create_job(project_id, "export")
 
     async def _run_export() -> dict[str, Any]:
+        async def _exec_ffmpeg(args: list[str]) -> None:
+            if queue.is_cancelled(job.id):
+                raise JobCancelledError()
+            await runner.run_ffmpeg(
+                args,
+                on_process_start=lambda proc: queue.register_process(job.id, proc),
+                on_process_end=lambda proc: queue.unregister_process(job.id, proc),
+            )
+            if queue.is_cancelled(job.id):
+                raise JobCancelledError()
+
+        if queue.is_cancelled(job.id):
+            raise JobCancelledError()
+        await queue.start_stage(job.id, stage_name="prep_graphics", progress_pct=10.0, vram_used_gb=0.0)
         # Optional Phase 5 AI extras under sequential VRAM barriers
         sr_plan = await run_super_resolution_stage(
             vram,
@@ -712,13 +779,14 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
 
         subs_dir = delivery_dir / "subtitles"
         subs_dir.mkdir(parents=True, exist_ok=True)
-        subs_map = build_subtitle_files(cues)
+        timeline_cues = remap_cues_to_clips(cues, clips)
+        subs_map = build_subtitle_files(timeline_cues)
         for lang_code, pair in subs_map.items():
             (subs_dir / f"{lang_code}.srt").write_text(pair["srt"], encoding="utf-8")
             (subs_dir / f"{lang_code}.vtt").write_text(pair["vtt"], encoding="utf-8")
             (subs_dir / f"{lang_code}.ass").write_text(
                 build_ass_subtitles(
-                    cues,
+                    timeline_cues,
                     width=canvas_w,
                     height=canvas_h,
                     theme=post_cfg.caption_theme,
@@ -727,16 +795,20 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 encoding="utf-8",
             )
             (subs_dir / f"{lang_code}_9x16.ass").write_text(
-                build_ass_subtitles(cues, width=1080, height=1920, theme=post_cfg.caption_theme, language=lang_code),
+                build_ass_subtitles(
+                    timeline_cues,
+                    width=1080,
+                    height=1920,
+                    theme=post_cfg.caption_theme,
+                    language=lang_code,
+                ),
                 encoding="utf-8",
             )
 
-        primary_lang = cues[0].language if cues else "pt-BR"
+        primary_lang = timeline_cues[0].language if timeline_cues else (cues[0].language if cues else "pt-BR")
         ass_burn = subs_dir / f"{primary_lang}.ass"
-        ass_burn_9x16 = subs_dir / f"{primary_lang}_9x16.ass"
         has_dialogues = ass_burn.exists() and "Dialogue:" in ass_burn.read_text(encoding="utf-8")
         burn_ass = ass_burn if (payload.burn_captions and has_dialogues) else None
-        burn_ass_short = ass_burn_9x16 if (payload.burn_captions and has_dialogues) else None
         master_out = delivery_dir / f"longform_{payload.preset}.mp4"
         caps = runner.capabilities()
         color_cfg = ColorGradeConfig(
@@ -768,6 +840,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 if c.media_asset_id in assets_by_id
                 else primary_asset.height,
                 has_audio=asset_has_audio.get(c.media_asset_id, has_audio),
+                audio_track_count=asset_audio_track_counts.get(c.media_asset_id, audio_track_count),
             )
             for c in clips
             if c.source_out_ms > c.source_in_ms
@@ -796,7 +869,22 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             caps,
         )
         async with vram.stage("ffmpeg_master_render", estimated_vram_gb=1.5):
-            await runner.run_ffmpeg(master_args)
+            if queue.is_cancelled(job.id):
+                raise JobCancelledError()
+            await queue.record_stage(
+                job.id,
+                stage_name="prep_graphics",
+                progress_pct=25.0,
+                vram_used_gb=0.0,
+                output={"overlays": len(overlays)},
+            )
+            await queue.start_stage(
+                job.id,
+                stage_name="ffmpeg_master_render",
+                progress_pct=30.0,
+                vram_used_gb=1.5 if caps.h264_nvenc else 0.0,
+            )
+            await _exec_ffmpeg(master_args)
             if not master_out.exists():
                 master_out.write_bytes(b"")
             await queue.record_stage(
@@ -809,6 +897,14 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
 
         # Shorts 9:16 60fps
         if payload.include_shorts:
+            if queue.is_cancelled(job.id):
+                raise JobCancelledError()
+            await queue.start_stage(
+                job.id,
+                stage_name="shorts_render",
+                progress_pct=60.0,
+                vram_used_gb=0.5 if caps.h264_nvenc else 0.0,
+            )
             shorts_dir = delivery_dir / "shorts_9x16_60fps"
             shorts_dir.mkdir(parents=True, exist_ok=True)
             for idx, sh in enumerate(shorts):
@@ -824,20 +920,37 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                             sh_asset = assets_by_id[aid]
                 except Exception:  # noqa: BLE001
                     crop_x = 0.5
+                sh_cues = slice_cues_for_window(cues, sh.start_ms, sh.end_ms)
+                sh_burn_ass: Path | None = None
+                if payload.burn_captions and sh_cues:
+                    sh_ass_path = subs_dir / f"short_{idx + 1}_{primary_lang}_9x16.ass"
+                    sh_ass_path.write_text(
+                        build_ass_subtitles(
+                            sh_cues,
+                            width=1080,
+                            height=1920,
+                            theme=post_cfg.caption_theme,
+                            language=primary_lang,
+                        ),
+                        encoding="utf-8",
+                    )
+                    sh_burn_ass = sh_ass_path
                 sh_args = FFmpegFiltergraphBuilder.build_master_command(
                     RenderSpec(
                         input_path=Path(sh_asset.source_path),
                         output_path=sh_out,
                         archetype=proj.archetype,
                         preset="9x16_60fps",
-                        burn_ass_path=burn_ass_short,
+                        burn_ass_path=sh_burn_ass,
                         lut_path=lut_path,
                         color=color_cfg,
                         audio=audio_cfg,
                         source_width=sh_asset.width,
                         source_height=sh_asset.height,
                         has_audio=asset_has_audio.get(sh_asset.id, has_audio),
-                        audio_track_count=audio_track_count,
+                        audio_track_count=asset_audio_track_counts.get(
+                            sh_asset.id, 1 if asset_has_audio.get(sh_asset.id, False) else 0
+                        ),
                         trim_start_ms=sh.start_ms,
                         trim_end_ms=sh.end_ms,
                         short_layout=sh.layout_mode,
@@ -847,7 +960,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                     ),
                     caps,
                 )
-                await runner.run_ffmpeg(sh_args)
+                await _exec_ffmpeg(sh_args)
                 if not sh_out.exists():
                     sh_out.write_bytes(b"")
             await queue.record_stage(
@@ -875,6 +988,9 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
         if backdrop_jpg and backdrop_jpg.exists():
             backdrop_jpg.unlink()
 
+        if queue.is_cancelled(job.id):
+            raise JobCancelledError()
+        await queue.start_stage(job.id, stage_name="nle_and_manifest", progress_pct=80.0, vram_used_gb=0.0)
         # Open NLE & DaVinci Resolve Free exports
         if payload.export_otio:
             export_otio(
@@ -904,12 +1020,17 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 preset=payload.preset,
             )
         if payload.prepare_resolve_linux_dnxhr:
+            if not caps.dnxhr:
+                raise RuntimeError("FFmpeg DNxHR encoder (dnxhd) is not available in this build")
             dnx_dir = delivery_dir / "resolve_linux_dnxhr"
             dnx_dir.mkdir(parents=True, exist_ok=True)
-            for asset in video_assets:
-                mov_out = dnx_dir / f"{Path(asset.source_path).stem}_dnxhr.mov"
+            stem_counts = Counter(Path(a.source_path).stem for a in video_assets)
+            for idx, asset in enumerate(video_assets):
+                stem = Path(asset.source_path).stem
+                out_name = f"{stem}_dnxhr.mov" if stem_counts[stem] == 1 else f"{stem}_{idx + 1}_dnxhr.mov"
+                mov_out = dnx_dir / out_name
                 dnx_args = FFmpegFiltergraphBuilder.build_resolve_linux_dnxhr_command(Path(asset.source_path), mov_out)
-                await runner.run_ffmpeg(dnx_args)
+                await _exec_ffmpeg(dnx_args)
                 if not mov_out.exists():
                     mov_out.write_bytes(b"")
 
@@ -938,43 +1059,152 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             ),
             encoding="utf-8",
         )
-        manifest_path = write_delivery_manifest(delivery_dir)
+        manifest_path = write_delivery_manifest(delivery_dir, ignore_relpaths=pre_existing_relpaths)
         return {"delivery_dir": str(delivery_dir), "manifest_path": str(manifest_path), "upscaler": sr_plan.backend}
 
     completed = await queue.run_job(job.id, _run_export)
     return _job_to_dto(completed)
 
 
-@router.get("/api/projects/{project_id}/exports", response_model=ExportArtifactListResponse, tags=["export"])
-async def list_project_exports(project_id: str, request: Request) -> ExportArtifactListResponse:
+def _get_allowed_export_roots(settings: Any) -> list[Path]:
+    raw = [
+        settings.export_dir.resolve(),
+        *(r.resolve() for r in getattr(settings, "export_roots", [])),
+        *(r.resolve() for r in settings.media_roots),
+    ]
+    deduped: list[Path] = []
+    for p in raw:
+        if p not in deduped:
+            deduped.append(p)
+    return deduped
+
+
+def _validate_export_dir(raw_path: str, settings: Any) -> Path:
+    raw_out = Path(raw_path)
+    if ".." in raw_out.parts:
+        raise HTTPException(status_code=403, detail="Export output_dir traversal '..' is forbidden")
+    candidate = raw_out.resolve()
+    allowed_roots = _get_allowed_export_roots(settings)
+    if not any(candidate == root or candidate.is_relative_to(root) for root in allowed_roots):
+        raise HTTPException(
+            status_code=403,
+            detail="Export output_dir escapes allowlisted export/media directories",
+        )
+    return candidate
+
+
+def _resolve_project_delivery_dir(
+    session: Session,
+    settings: Any,
+    project_id: str,
+    override_dir: str | None = None,
+) -> Path:
+    if override_dir:
+        return _validate_export_dir(override_dir, settings)
+    latest_export = session.exec(
+        select(RenderJob)
+        .where(
+            RenderJob.project_id == project_id,
+            RenderJob.job_type == "export",
+            RenderJob.status == "completed",
+        )
+        .order_by(RenderJob.updated_at.desc())  # type: ignore[attr-defined]
+    ).first()
+    if latest_export and latest_export.result_json:
+        try:
+            saved_dir = json.loads(latest_export.result_json).get("delivery_dir")
+            if isinstance(saved_dir, str) and saved_dir.strip():
+                return _validate_export_dir(saved_dir, settings)
+        except Exception:  # noqa: BLE001
+            pass
+    return Path((settings.export_dir / project_id).resolve())
+
+
+@router.get("/api/exports/directories", response_model=ExportDirectoryBrowseResponse, tags=["export"])
+async def browse_export_directories(
+    request: Request,
+    parent: str | None = None,
+) -> ExportDirectoryBrowseResponse:
     settings = request.app.state.settings
-    delivery_dir = (settings.export_dir / project_id).resolve()
-    artifacts: list[ExportArtifactItem] = []
-    if delivery_dir.exists() and delivery_dir.is_dir():
-        for path in sorted(delivery_dir.rglob("*")):
-            if not path.is_file():
+    settings.export_dir.mkdir(parents=True, exist_ok=True)
+    allowed_roots = _get_allowed_export_roots(settings)
+    current_dir = _validate_export_dir(parent, settings) if parent else settings.export_dir.resolve()
+
+    parent_dir: str | None = None
+    if current_dir not in allowed_roots:
+        cand_parent = current_dir.parent
+        if any(cand_parent == root or cand_parent.is_relative_to(root) for root in allowed_roots):
+            parent_dir = str(cand_parent)
+
+    subdirs: list[ExportDirectoryItem] = []
+    if current_dir.exists() and current_dir.is_dir():
+        for child in sorted(current_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not child.is_dir() or child.name.startswith("."):
                 continue
-            rel = path.relative_to(delivery_dir).as_posix()
-            ext = path.suffix.lower()
-            kind = (
-                "video"
-                if ext in (".mp4", ".mov")
-                else "image"
-                if ext in (".png", ".jpg", ".svg")
-                else "subtitle"
-                if ext in (".srt", ".vtt", ".ass")
-                else "timeline"
-                if ext in (".otio", ".fcpxml", ".mlt")
-                else "metadata"
+            resolved_child = child.resolve()
+            if any(resolved_child == root or resolved_child.is_relative_to(root) for root in allowed_roots):
+                subdirs.append(ExportDirectoryItem(name=child.name, path=str(resolved_child)))
+
+    return ExportDirectoryBrowseResponse(
+        default_export_dir=str(settings.export_dir.resolve()),
+        allowed_roots=[str(r) for r in allowed_roots],
+        current_dir=str(current_dir),
+        parent_dir=parent_dir,
+        subdirectories=subdirs,
+    )
+
+
+@router.get("/api/projects/{project_id}/exports", response_model=ExportArtifactListResponse, tags=["export"])
+async def list_project_exports(
+    project_id: str,
+    request: Request,
+    output_dir: str | None = None,
+) -> ExportArtifactListResponse:
+    settings = request.app.state.settings
+    with Session(request.app.state.engine) as session:
+        delivery_dir = _resolve_project_delivery_dir(session, settings, project_id, output_dir)
+    default_delivery_dir = (settings.export_dir / project_id).resolve()
+
+    candidate_files: list[Path] = []
+    if delivery_dir.exists() and delivery_dir.is_dir():
+        manifest_path = delivery_dir / "manifest.sha256.json"
+        if delivery_dir != default_delivery_dir and manifest_path.is_file():
+            try:
+                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                art_keys = list((manifest_data.get("artifacts") or {}).keys())
+                for rel in sorted(art_keys):
+                    fp = (delivery_dir / rel).resolve()
+                    if fp.is_relative_to(delivery_dir) and fp.is_file():
+                        candidate_files.append(fp)
+                candidate_files.append(manifest_path)
+            except Exception:  # noqa: BLE001
+                candidate_files = [p for p in sorted(delivery_dir.rglob("*")) if p.is_file()]
+        else:
+            candidate_files = [p for p in sorted(delivery_dir.rglob("*")) if p.is_file()]
+
+    artifacts: list[ExportArtifactItem] = []
+    for path in candidate_files:
+        rel = path.relative_to(delivery_dir).as_posix()
+        ext = path.suffix.lower()
+        kind = (
+            "video"
+            if ext in (".mp4", ".mov")
+            else "image"
+            if ext in (".png", ".jpg", ".svg")
+            else "subtitle"
+            if ext in (".srt", ".vtt", ".ass")
+            else "timeline"
+            if ext in (".otio", ".fcpxml", ".mlt")
+            else "metadata"
+        )
+        artifacts.append(
+            ExportArtifactItem(
+                relpath=rel,
+                size_bytes=path.stat().st_size,
+                kind=kind,
+                url=f"/api/projects/{project_id}/exports/{rel}",
             )
-            artifacts.append(
-                ExportArtifactItem(
-                    relpath=rel,
-                    size_bytes=path.stat().st_size,
-                    kind=kind,
-                    url=f"/api/projects/{project_id}/exports/{rel}",
-                )
-            )
+        )
     return ExportArtifactListResponse(
         project_id=project_id,
         delivery_dir=str(delivery_dir),
@@ -983,9 +1213,15 @@ async def list_project_exports(project_id: str, request: Request) -> ExportArtif
 
 
 @router.get("/api/projects/{project_id}/exports/{relpath:path}", tags=["export"])
-async def download_project_export(project_id: str, relpath: str, request: Request) -> FileResponse:
+async def download_project_export(
+    project_id: str,
+    relpath: str,
+    request: Request,
+    output_dir: str | None = None,
+) -> FileResponse:
     settings = request.app.state.settings
-    delivery_dir = (settings.export_dir / project_id).resolve()
+    with Session(request.app.state.engine) as session:
+        delivery_dir = _resolve_project_delivery_dir(session, settings, project_id, output_dir)
     if ".." in Path(relpath).parts:
         raise HTTPException(status_code=403, detail="Invalid export artifact path")
     target = (delivery_dir / relpath).resolve()
@@ -1008,6 +1244,15 @@ async def cancel_job(job_id: str, request: Request) -> JobResponse:
     job = request.app.state.job_queue.cancel_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    await request.app.state.job_bus.publish(
+        {
+            "job_id": job.id,
+            "project_id": job.project_id,
+            "job_type": job.job_type,
+            "stage": "cancelled",
+            "status": "cancelled",
+        }
+    )
     return _job_to_dto(job)
 
 

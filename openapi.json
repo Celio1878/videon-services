@@ -96,6 +96,74 @@
         "title": "ExportArtifactListResponse",
         "type": "object"
       },
+      "ExportDirectoryBrowseResponse": {
+        "properties": {
+          "allowed_roots": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Roots",
+            "type": "array"
+          },
+          "current_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Dir"
+          },
+          "default_export_dir": {
+            "title": "Default Export Dir",
+            "type": "string"
+          },
+          "parent_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Dir"
+          },
+          "subdirectories": {
+            "items": {
+              "$ref": "#/components/schemas/ExportDirectoryItem"
+            },
+            "title": "Subdirectories",
+            "type": "array"
+          }
+        },
+        "required": [
+          "default_export_dir",
+          "allowed_roots"
+        ],
+        "title": "ExportDirectoryBrowseResponse",
+        "type": "object"
+      },
+      "ExportDirectoryItem": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "path"
+        ],
+        "title": "ExportDirectoryItem",
+        "type": "object"
+      },
       "ExportRequest": {
         "properties": {
           "burn_captions": {
@@ -697,6 +765,11 @@
             "title": "Capabilities",
             "type": "object"
           },
+          "default_resolution": {
+            "default": "1080p60",
+            "title": "Default Resolution",
+            "type": "string"
+          },
           "ffmpeg": {
             "additionalProperties": true,
             "title": "Ffmpeg",
@@ -729,6 +802,20 @@
           "status": {
             "title": "Status",
             "type": "string"
+          },
+          "supported_archetypes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Supported Archetypes",
+            "type": "array"
+          },
+          "supported_luts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Supported Luts",
+            "type": "array"
           }
         },
         "required": [
@@ -969,10 +1056,59 @@
   "info": {
     "description": "Local-first FastAPI + SQLite WAL + FFmpeg NVENC AI Video Editing Studio (127.0.0.1:8030).",
     "title": "VideOn Desktop Orchestrator",
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/exports/directories": {
+      "get": {
+        "operationId": "browse_export_directories_api_exports_directories_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "parent",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Parent"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportDirectoryBrowseResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Browse Export Directories",
+        "tags": [
+          "export"
+        ]
+      }
+    },
     "/api/jobs/{job_id}": {
       "get": {
         "operationId": "get_job_api_jobs__job_id__get",
@@ -1520,6 +1656,22 @@
               "title": "Project Id",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "output_dir",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Output Dir"
+            }
           }
         ],
         "responses": {
@@ -1570,6 +1722,22 @@
             "schema": {
               "title": "Relpath",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "output_dir",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Output Dir"
             }
           }
         ],

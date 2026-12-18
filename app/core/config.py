@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="VIDEON_", env_file=".env", extra="ignore")
 
     app_name: str = "VideOn Desktop Orchestrator"
-    version: str = "0.1.0"
+    version: str = "0.2.0"
     host: str = "127.0.0.1"
     port: int = 8030
     lan_mode: bool = False
@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     media_roots: Annotated[list[Path], NoDecode] = Field(default_factory=lambda: [Path("./data/recordings")])
     scratch_dir: Path = Path("./data/scratch")
     export_dir: Path = Path("./data/exports")
+    export_roots: Annotated[list[Path], NoDecode] = Field(default_factory=list)
     scratch_max_gb: float = 20.0
     hf_home: Path = Path("./data/hf_cache")
     db_url: str | None = None
@@ -70,7 +71,7 @@ class Settings(BaseSettings):
     )
     cors_origin_regex: str = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
 
-    @field_validator("media_roots", mode="before")
+    @field_validator("media_roots", "export_roots", mode="before")
     @classmethod
     def _parse_media_roots(cls, value: Any) -> list[Path]:
         return [Path(p) for p in _parse_str_list(value)]
