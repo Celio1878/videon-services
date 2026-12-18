@@ -39,6 +39,53 @@ def build_sidechain_ducking_filter(cfg: AudioMasteringConfig) -> str:
     return validate_complex_filtergraph(expr)
 
 
+def build_gym_sfx_bed_filter(cfg: AudioMasteringConfig) -> str:
+    """Filter floor rumble, tame barbell clanks, and master gym SFX bed to target LUFS."""
+    lufs = max(-24.0, min(-9.0, cfg.lufs_target))
+    tp = max(-3.0, min(-0.5, cfg.true_peak_db))
+    chain = (
+        "highpass=f=100,"
+        "lowpass=f=12000,"
+        "acompressor=threshold=-16dB:ratio=4:attack=5:release=100,"
+        f"loudnorm=I={lufs}:TP={tp}:LRA=11"
+    )
+    return validate_filter_text(chain)
+
+
+def build_gym_bgm_mix_chains(
+    cfg: AudioMasteringConfig,
+    *,
+    sfx_pad: str,
+    bgm_pad: str,
+    out_pad: str,
+    has_narration: bool = False,
+) -> list[str]:
+    """Mix attenuated gym SFX bed (-12 dB default) with looped BGM, ducking BGM if narration exists."""
+    sfx_gain = max(-24.0, min(0.0, cfg.game_ducking_db))
+    lufs = max(-24.0, min(-9.0, cfg.lufs_target))
+    tp = max(-3.0, min(-0.5, cfg.true_peak_db))
+
+    if has_narration:
+        chains = [
+            f"{sfx_pad}highpass=f=100,lowpass=f=12000,acompressor=threshold=-16dB:ratio=4:attack=5:release=100,"
+            f"asplit=2[gym_sc][gym_vox]",
+            f"{bgm_pad}aformat=sample_rates=48000:channel_layouts=stereo,volume=-2.0dB[gym_bgm_raw]",
+            "[gym_bgm_raw][gym_sc]sidechaincompress=threshold=0.03:ratio=4.0:attack=25:release=250[gym_bgm]",
+            f"[gym_vox][gym_bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            f"loudnorm=I={lufs}:TP={tp}:LRA=11{out_pad}",
+        ]
+    else:
+        chains = [
+            f"{sfx_pad}highpass=f=100,lowpass=f=12000,acompressor=threshold=-16dB:ratio=4:attack=5:release=100,"
+            f"volume={sfx_gain:.1f}dB[gym_sfx]",
+            f"{bgm_pad}aformat=sample_rates=48000:channel_layouts=stereo,volume=-2.0dB[gym_bgm]",
+            f"[gym_sfx][gym_bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            f"loudnorm=I={lufs}:TP={tp}:LRA=11{out_pad}",
+        ]
+    validate_complex_filtergraph(";".join(chains))
+    return chains
+
+
 def deepfilternet_available() -> bool:
     """Return True if optional DeepFilterNet package is installed."""
     try:

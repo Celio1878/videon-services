@@ -51,6 +51,9 @@ async def test_phase5_extras_and_codescreen_sr_bypass(tmp_path: Path) -> None:
     gm = plan_upscale_strategy(archetype="gaming", requested_upscaler="real_esrgan")
     assert gm.backend == "real_esrgan"
 
+    gm_1080 = plan_upscale_strategy(archetype="gaming", requested_upscaler="real_esrgan", target_preset="1080p60")
+    assert gm_1080.backend == "lanczos_cas" and gm_1080.bypass_reason is not None
+
     vram = RTX3070VRAMStageManager(max_vram_gb=6.8)
     assert await run_frame_interpolation_stage(vram, source_fps=30.0, enabled=True) == 60
     assert await run_webcam_matting_stage(vram, mode="cutout") == "cutout"

@@ -7,7 +7,7 @@ from typing import Any
 from app.ingest.runner import FFmpegCapabilities, MediaRunResult
 from app.llm.ollama import DirectorChapter, DirectorOverlaySuggestion, DirectorPlan, DirectorShortHook
 from app.stt.provider import SilenceInterval, STTResult, TranscribedWord
-from app.vision.analyzer import CodeROIBox, CropKeyframe, VisionAnalysisResult, smooth_crop_track
+from app.vision.analyzer import ActiveSetWindow, CodeROIBox, CropKeyframe, VisionAnalysisResult, smooth_crop_track
 
 
 class FakeMediaRunner:
@@ -28,6 +28,20 @@ class FakeMediaRunner:
         )
 
     async def probe(self, path: str) -> dict[str, Any]:
+        if path.lower().endswith((".mp3", ".flac", ".m4a")):
+            return {
+                "format": {"duration": "45.0"},
+                "streams": [
+                    {
+                        "index": 0,
+                        "codec_type": "audio",
+                        "codec_name": "mp3",
+                        "sample_rate": "48000",
+                        "channels": 2,
+                        "tags": {"title": "bgm"},
+                    }
+                ],
+            }
         return {
             "format": {"duration": "32.0"},
             "streams": [
@@ -100,6 +114,12 @@ class FakeVisionAnalyzer:
             motion_peaks_ms=[8000, 22000] if archetype == "gaming" else [],
             face_track=smooth_crop_track(raw_face),
             code_rois=[CodeROIBox(0, 16000, 0.32, 0.42, 1.35)] if archetype == "code-screen" else [],
+            active_sets=[
+                ActiveSetWindow(4000, 14000, 14.5, 0.42, 0.48),
+                ActiveSetWindow(20000, 29000, 18.2, 0.56, 0.46),
+            ]
+            if archetype == "gym-workout"
+            else [],
         )
 
     async def unload(self) -> None:

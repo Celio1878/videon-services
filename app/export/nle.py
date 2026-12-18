@@ -123,19 +123,23 @@ def export_fcpxml(
     clips: list[TimelineClip],
     assets_by_id: dict[str, MediaAsset],
     out_path: Path,
+    preset: str = "1080p60",
 ) -> Path:
-    """Export DaVinci Resolve (Free)-ready FCPXML v1.10 at 2560x1440 60fps using Python stdlib XML."""
+    """Export DaVinci Resolve (Free)-ready FCPXML v1.10 at 1080p60 or 1440p60 using Python stdlib XML."""
     fps = revision.target_fps or 60
+    is_1440 = preset == "1440p60"
+    fmt_name = "FFVideoFormat1440p60" if is_1440 else "FFVideoFormat1080p60"
+    w_str, h_str = ("2560", "1440") if is_1440 else ("1920", "1080")
     root = ET.Element("fcpxml", version="1.10")
     resources = ET.SubElement(root, "resources")
     ET.SubElement(
         resources,
         "format",
         id="r1",
-        name="FFVideoFormat1440p60",
+        name=fmt_name,
         frameDuration=f"1/{fps}s",
-        width="2560",
-        height="1440",
+        width=w_str,
+        height=h_str,
     )
 
     asset_refs: dict[str, str] = {}
@@ -189,16 +193,20 @@ def export_mlt(
     clips: list[TimelineClip],
     assets_by_id: dict[str, MediaAsset],
     out_path: Path,
+    preset: str = "1080p60",
 ) -> Path:
-    """Export Kdenlive-compatible MLT XML (`.mlt`) at 2560x1440 60fps via Python stdlib (zero GPL linking)."""
+    """Export Kdenlive-compatible MLT XML (`.mlt`) at 1080p60 or 1440p60 via Python stdlib (zero GPL linking)."""
     fps = revision.target_fps or 60
+    is_1440 = preset == "1440p60"
+    desc = "VideOn 1440p 60fps" if is_1440 else "VideOn 1080p 60fps"
+    w_str, h_str = ("2560", "1440") if is_1440 else ("1920", "1080")
     mlt = ET.Element("mlt", LC_NUMERIC="C", version="7.0.0", title=project.name)
     ET.SubElement(
         mlt,
         "profile",
-        description="VideOn 1440p 60fps",
-        width="2560",
-        height="1440",
+        description=desc,
+        width=w_str,
+        height=h_str,
         progressive="1",
         sample_aspect_num="1",
         sample_aspect_den="1",

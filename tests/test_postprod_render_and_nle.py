@@ -28,8 +28,22 @@ def test_audio_color_and_1440p60_render_compiler_nvenc_and_cpu_fallback(tmp_path
     cf = build_color_filter(ColorGradeConfig(lut_name="warm_talking_head", exposure=0.2), lut_path=lut)
     assert "lut3d=" in cf
 
+    # Default preset is 1080p60 (fast native master)
+    spec_default = RenderSpec(
+        input_path=tmp_path / "in.mp4", output_path=tmp_path / "out_1080.mp4", archetype="code-screen", lut_path=lut
+    )
+    default_cmd = FFmpegFiltergraphBuilder.build_master_command(
+        spec_default, FFmpegCapabilities(True, True, True, True, True)
+    )
+    assert "scale=1920:1080:flags=spline36" in " ".join(default_cmd)
+
+    # Optional 1440p60 high-res master
     spec = RenderSpec(
-        input_path=tmp_path / "in.mp4", output_path=tmp_path / "out.mp4", archetype="code-screen", lut_path=lut
+        input_path=tmp_path / "in.mp4",
+        output_path=tmp_path / "out.mp4",
+        archetype="code-screen",
+        preset="1440p60",
+        lut_path=lut,
     )
     nvenc_cmd = FFmpegFiltergraphBuilder.build_master_command(spec, FFmpegCapabilities(True, True, True, True, True))
     assert "h264_nvenc" in nvenc_cmd
@@ -91,3 +105,31 @@ def test_full_export_1440p60_and_open_nle_roundtrip(client: TestClient, tmp_sett
     assert "project.otio" in manifest["artifacts"]
     assert "project.fcpxml" in manifest["artifacts"]
     assert "project.mlt" in manifest["artifacts"]
+
+
+def test_default_export_1080p60_and_sr_bypass(client: TestClient, tmp_settings: Settings) -> None:
+    src = tmp_settings.media_roots[0] / "fast_1080p.mkv"
+    src.write_bytes(b"video-bytes")
+    proj = client.post("/api/projects", json={"name": "FastDefault", "archetype": "gaming"}).json()
+    assert proj["target_resolution"] == "1080p60"
+
+    client.patch(f"/api/projects/{proj['id']}/postprod", json={"upscaler": "real_esrgan"})
+    client.post(f"/api/projects/{proj['id']}/scan", json={"paths": [str(src)]})
+    client.post(f"/api/projects/{proj['id']}/direct", json={"archetype": "gaming"})
+
+    exp = client.post(f"/api/projects/{proj['id']}/export", json={"include_shorts": True})
+    assert exp.status_code == 200
+    job = exp.json()
+    assert job["status"] == "completed"
+    assert job["result"]["upscaler"] == "lanczos_cas"
+
+    d = Path(job["result"]["delivery_dir"])
+    assert (d / "longform_1080p60.mp4").exists()
+
+    fcpxml_root = ET.parse(d / "project.fcpxml").getroot()
+    fmt = fcpxml_root.find("./resources/format")
+    assert fmt is not None and fmt.attrib["width"] == "1920" and fmt.attrib["height"] == "1080"
+
+    mlt_root = ET.parse(d / "project.mlt").getroot()
+    prof = mlt_root.find("profile")
+    assert prof is not None and prof.attrib["width"] == "1920" and prof.attrib["height"] == "1080"

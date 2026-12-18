@@ -9,8 +9,8 @@ from app.core.config import Settings
 from app.stt.provider import build_initial_prompt
 
 
-@pytest.mark.parametrize("archetype", ["gaming", "code-screen", "talking-head", "idea-pitch"])
-def test_all_4_archetypes_direct_pipeline_and_edl_undo_redo(
+@pytest.mark.parametrize("archetype", ["gaming", "code-screen", "talking-head", "idea-pitch", "gym-workout"])
+def test_all_5_archetypes_direct_pipeline_and_edl_undo_redo(
     client: TestClient, tmp_settings: Settings, archetype: str
 ) -> None:
     src = tmp_settings.media_roots[0] / f"{archetype}_1080p.mkv"

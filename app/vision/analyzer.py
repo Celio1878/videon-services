@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
+import tempfile
 from dataclasses import dataclass, field
-from typing import Protocol
+from pathlib import Path
+from typing import Any, Protocol
+
+import numpy as np
+import numpy.typing as npt
+
+from app.ingest.runner import MediaRunner
 
 
 @dataclass(frozen=True)
@@ -25,11 +34,149 @@ class CodeROIBox:
 
 
 @dataclass(frozen=True)
+class ActiveSetWindow:
+    start_ms: int
+    end_ms: int
+    peak_energy: float
+    subject_cx: float = 0.5
+    subject_cy: float = 0.45
+
+
+@dataclass(frozen=True)
 class VisionAnalysisResult:
     shot_boundaries_ms: list[int] = field(default_factory=list)
     motion_peaks_ms: list[int] = field(default_factory=list)
     face_track: list[CropKeyframe] = field(default_factory=list)
     code_rois: list[CodeROIBox] = field(default_factory=list)
+    active_sets: list[ActiveSetWindow] = field(default_factory=list)
+
+
+def _compute_motion_centroid(diff: npt.NDArray[Any]) -> tuple[float, float]:
+    """Compute intensity-weighted (cx, cy) centroid of active frame-diff pixels in [0, 1]."""
+    h, w = diff.shape[:2]
+    if h <= 0 or w <= 0:
+        return (0.5, 0.45)
+    mask = diff > 18
+    if int(np.count_nonzero(mask)) <= 20:
+        return (0.5, 0.45)
+    weights = np.where(mask, diff.astype(np.float32), 0.0)
+    total = float(np.sum(weights))
+    if total <= 1e-6:
+        return (0.5, 0.45)
+    ys, xs = np.nonzero(mask)
+    w_vals = weights[ys, xs]
+    cx = float(np.sum(xs * w_vals) / total) / float(w)
+    cy = float(np.sum(ys * w_vals) / total) / float(h)
+    return (round(min(max(cx, 0.15), 0.85), 4), round(min(max(cy, 0.15), 0.85), 4))
+
+
+def detect_active_sets_from_energy(
+    samples: list[tuple[int, float, float, float]],
+    duration_ms: int,
+    *,
+    min_set_ms: int = 3500,
+    merge_gap_ms: int = 6000,
+) -> list[ActiveSetWindow]:
+    """Separate sustained lifting sets from static walk-in, rest gaps, and walk-out dead time."""
+    dur = max(1000, duration_ms)
+    if not samples:
+        return [ActiveSetWindow(start_ms=0, end_ms=dur, peak_energy=1.0, subject_cx=0.5, subject_cy=0.45)]
+
+    times = np.array([s[0] for s in samples], dtype=np.int64)
+    energies = np.array([s[1] for s in samples], dtype=np.float32)
+    cxs = np.array([s[2] for s in samples], dtype=np.float32)
+    cys = np.array([s[3] for s in samples], dtype=np.float32)
+
+    # Smooth over ~3s window based on sample spacing
+    avg_step_ms = max(250, int((times[-1] - times[0]) / max(1, len(times) - 1))) if len(times) > 1 else 1000
+    win_n = max(1, min(len(energies), int(round(3000.0 / avg_step_ms))))
+    if win_n > 1:
+        kernel = np.ones(win_n, dtype=np.float32) / float(win_n)
+        smooth = np.convolve(energies, kernel, mode="same")
+    else:
+        smooth = energies
+
+    p25 = float(np.percentile(smooth, 25))
+    p85 = float(np.percentile(smooth, 85))
+    spread = p85 - p25
+
+    if spread < 0.35:
+        trim_in = min(1500, int(dur * 0.1)) if dur >= 8000 else 0
+        trim_out = max(trim_in + 1000, dur - min(1000, int(dur * 0.08))) if dur >= 8000 else dur
+        total_e = float(np.sum(energies))
+        cx = float(np.sum(cxs * energies) / total_e) if total_e > 1e-6 else 0.5
+        cy = float(np.sum(cys * energies) / total_e) if total_e > 1e-6 else 0.45
+        return [
+            ActiveSetWindow(
+                start_ms=trim_in,
+                end_ms=trim_out,
+                peak_energy=round(float(np.max(energies)), 3),
+                subject_cx=round(min(max(cx, 0.15), 0.85), 4),
+                subject_cy=round(min(max(cy, 0.15), 0.85), 4),
+            )
+        ]
+
+    thresh = max(p25 + 0.35 * spread, float(np.mean(smooth)) * 0.85)
+    raw_spans: list[tuple[int, int]] = []
+    in_set = False
+    seg_start = 0
+    for idx, val in enumerate(smooth):
+        if val >= thresh and not in_set:
+            in_set = True
+            seg_start = idx
+        elif val < thresh and in_set:
+            in_set = False
+            raw_spans.append((seg_start, max(seg_start, idx - 1)))
+    if in_set:
+        raw_spans.append((seg_start, len(smooth) - 1))
+
+    # Merge spans separated by < merge_gap_ms (brief intra-set rest pauses)
+    merged_idx: list[tuple[int, int]] = []
+    for s_i, e_i in raw_spans:
+        if not merged_idx:
+            merged_idx.append((s_i, e_i))
+            continue
+        prev_s, prev_e = merged_idx[-1]
+        if int(times[s_i]) - int(times[prev_e]) <= merge_gap_ms:
+            merged_idx[-1] = (prev_s, e_i)
+        else:
+            merged_idx.append((s_i, e_i))
+
+    windows: list[ActiveSetWindow] = []
+    for s_i, e_i in merged_idx:
+        s_ms = int(times[s_i])
+        e_ms = min(dur, int(times[e_i]) + avg_step_ms)
+        if e_ms - s_ms < min_set_ms:
+            continue
+        sl_e = energies[s_i : e_i + 1]
+        w_sum = float(np.sum(sl_e))
+        cx = float(np.sum(cxs[s_i : e_i + 1] * sl_e) / w_sum) if w_sum > 1e-6 else 0.5
+        cy = float(np.sum(cys[s_i : e_i + 1] * sl_e) / w_sum) if w_sum > 1e-6 else 0.45
+        windows.append(
+            ActiveSetWindow(
+                start_ms=s_ms,
+                end_ms=e_ms,
+                peak_energy=round(float(np.max(sl_e)), 3),
+                subject_cx=round(min(max(cx, 0.15), 0.85), 4),
+                subject_cy=round(min(max(cy, 0.15), 0.85), 4),
+            )
+        )
+
+    if not windows:
+        peak_idx = int(np.argmax(smooth))
+        peak_t = int(times[peak_idx])
+        s_ms = max(0, peak_t - 10_000)
+        e_ms = min(dur, max(s_ms + 1000, peak_t + 10_000))
+        return [
+            ActiveSetWindow(
+                start_ms=s_ms,
+                end_ms=e_ms,
+                peak_energy=round(float(energies[peak_idx]), 3),
+                subject_cx=round(float(cxs[peak_idx]), 4),
+                subject_cy=round(float(cys[peak_idx]), 4),
+            )
+        ]
+    return windows
 
 
 def smooth_crop_track(points: list[CropKeyframe], alpha: float = 0.25) -> list[CropKeyframe]:
@@ -65,40 +212,221 @@ class VisionAnalyzer(Protocol):
     async def unload(self) -> None: ...
 
 
-class OpenCVVisionAnalyzer:
-    """Open-source PySceneDetect + OpenCV + MediaPipe/YuNet + RapidOCR analyzer (`[ai]` extra)."""
+_SCDET_TIME_RE = re.compile(r"lavfi\.scd\.time:\s*([0-9.]+)")
 
-    async def analyze(self, media_path: str, *, archetype: str) -> VisionAnalysisResult:
+
+async def ffmpeg_scdet_fallback(media_path: str, runner: MediaRunner | None) -> VisionAnalysisResult:
+    """Zero-extra fallback detecting real shot boundaries via FFmpeg scdet."""
+    if runner is None or not runner.capabilities().ffmpeg_available:
+        return VisionAnalysisResult()
+    try:
+        res = await runner.run_ffmpeg(
+            ["-i", media_path, "-vf", "scdet=t=10.0", "-f", "null", "-"],
+            timeout_sec=120.0,
+        )
+    except RuntimeError:
+        return VisionAnalysisResult()
+
+    shots = [0]
+    for line in res.stderr.splitlines():
+        m = _SCDET_TIME_RE.search(line)
+        if m:
+            ms = int(float(m.group(1)) * 1000)
+            if ms > shots[-1] + 500:
+                shots.append(ms)
+    return VisionAnalysisResult(shot_boundaries_ms=shots, motion_peaks_ms=shots[1:4])
+
+
+async def ffmpeg_gym_motion_fallback(media_path: str, runner: MediaRunner | None) -> VisionAnalysisResult:
+    """Zero-extra gym fallback extracting 1fps grayscale frames via FFmpeg for active-set detection."""
+    if runner is None or not runner.capabilities().ffmpeg_available:
+        return VisionAnalysisResult()
+    w, h = 160, 90
+    frame_bytes = w * h
+    with tempfile.TemporaryDirectory() as tmpdir:
+        raw_path = Path(tmpdir) / "frames.gray"
         try:
-            import cv2
-        except ImportError as exc:
-            raise RuntimeError("Install optional `[ai]` extra for OpenCV/Vision analysis.") from exc
+            await runner.run_ffmpeg(
+                ["-i", media_path, "-vf", f"fps=1,scale={w}:{h},format=gray", "-f", "rawvideo", str(raw_path)],
+                timeout_sec=120.0,
+            )
+        except RuntimeError:
+            return await ffmpeg_scdet_fallback(media_path, runner)
+        if not raw_path.exists():
+            return await ffmpeg_scdet_fallback(media_path, runner)
+        raw_bytes = raw_path.read_bytes()
+
+    n_frames = len(raw_bytes) // frame_bytes
+    if n_frames < 2:
+        return await ffmpeg_scdet_fallback(media_path, runner)
+
+    frames = np.frombuffer(raw_bytes[: n_frames * frame_bytes], dtype=np.uint8).reshape((n_frames, h, w))
+    samples: list[tuple[int, float, float, float]] = []
+    track: list[CropKeyframe] = []
+    for idx in range(1, n_frames):
+        diff = np.abs(frames[idx].astype(np.int16) - frames[idx - 1].astype(np.int16)).astype(np.uint8)
+        score = float(np.mean(diff))
+        cx, cy = _compute_motion_centroid(diff)
+        t_ms = idx * 1000
+        samples.append((t_ms, score, cx, cy))
+        track.append(CropKeyframe(time_ms=t_ms, center_x=cx, center_y=cy, zoom=1.04))
+
+    duration_ms = n_frames * 1000
+    active_sets = detect_active_sets_from_energy(samples, duration_ms)
+    motion_peaks = [int((w_s.start_ms + w_s.end_ms) // 2) for w_s in active_sets]
+    return VisionAnalysisResult(
+        shot_boundaries_ms=[0, *[w_s.start_ms for w_s in active_sets if w_s.start_ms > 0]],
+        motion_peaks_ms=motion_peaks,
+        face_track=smooth_crop_track(track, alpha=0.2),
+        active_sets=active_sets,
+    )
+
+
+class OpenCVVisionAnalyzer:
+    """Open-source OpenCV frame-diff/Haar + FFmpeg scdet analyzer."""
+
+    def __init__(self, media_runner: MediaRunner | None = None) -> None:
+        self._runner = media_runner
+
+    def _analyze_sync(self, media_path: str, *, archetype: str) -> VisionAnalysisResult:
+        import cv2
 
         cap = cv2.VideoCapture(media_path)
         if not cap.isOpened():
             return VisionAnalysisResult()
         try:
-            fps = float(cap.get(cv2.CAP_PROP_FPS) or 60.0)
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            if fps < 1.0 or fps > 240.0:
+                fps = 30.0
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            duration_ms = int((total_frames / max(fps, 1.0)) * 1000)
+            duration_ms = int((total_frames / max(fps, 1.0)) * 1000) if total_frames > 0 else 0
+
+            # Sample ~2 fps, capped at 240 frames so long videos stay fast
+            target_step = max(1, int(round(fps / 2.0)))
+            if total_frames > 0:
+                target_step = max(target_step, total_frames // 240)
+
+            cv2_data = getattr(cv2, "data", None)
+            haarcascades = getattr(cv2_data, "haarcascades", "") if cv2_data is not None else ""
+            cascade_path = f"{haarcascades}haarcascade_frontalface_default.xml" if haarcascades else ""
+            face_cascade = cv2.CascadeClassifier(cascade_path) if cascade_path else None
+
+            prev_gray: npt.NDArray[Any] | None = None
+            diffs: list[tuple[int, float]] = []
+            motion_samples: list[tuple[int, float, float, float]] = []
+            raw_faces: list[CropKeyframe] = []
+            motion_track: list[CropKeyframe] = []
+            diff_accum: npt.NDArray[np.float32] | None = None
+
+            frame_idx = 0
+            while True:
+                ok = cap.grab()
+                if not ok:
+                    break
+                if frame_idx % target_step == 0:
+                    ret, frame = cap.retrieve()
+                    if not ret or frame is None:
+                        break
+                    t_ms = int((frame_idx / fps) * 1000)
+                    small = cv2.resize(frame, (320, 180))
+                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+                    if prev_gray is not None:
+                        diff = cv2.absdiff(gray, prev_gray)
+                        score = float(np.mean(diff))
+                        diffs.append((t_ms, score))
+                        cx_m, cy_m = _compute_motion_centroid(diff)
+                        motion_samples.append((t_ms, score, cx_m, cy_m))
+                        motion_track.append(CropKeyframe(time_ms=t_ms, center_x=cx_m, center_y=cy_m, zoom=1.04))
+                        diff_f = diff.astype(np.float32)
+                        diff_accum = diff_f if diff_accum is None else (diff_accum + diff_f)
+                    prev_gray = gray
+
+                    if face_cascade is not None and not face_cascade.empty():
+                        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=4, minSize=(24, 24))
+                        if len(faces) > 0:
+                            x, y, w, h = max(faces, key=lambda f: int(f[2]) * int(f[3]))
+                            raw_faces.append(
+                                CropKeyframe(
+                                    time_ms=t_ms,
+                                    center_x=round((x + w / 2.0) / 320.0, 4),
+                                    center_y=round((y + h / 2.0) / 180.0, 4),
+                                    zoom=1.05,
+                                )
+                            )
+                frame_idx += 1
         finally:
             cap.release()
 
-        raw_face = [
-            CropKeyframe(time_ms=0, center_x=0.5, center_y=0.38, zoom=1.0),
-            CropKeyframe(time_ms=max(1000, duration_ms // 2), center_x=0.52, center_y=0.38, zoom=1.05),
-        ]
-        code_rois = (
-            [CodeROIBox(start_ms=0, end_ms=max(2000, duration_ms), center_x=0.35, center_y=0.45, zoom=1.35)]
-            if archetype == "code-screen"
-            else []
-        )
+        if duration_ms <= 0 and diffs:
+            duration_ms = diffs[-1][0]
+
+        shot_boundaries_ms: list[int] = [0]
+        motion_peaks_ms: list[int] = []
+        if diffs:
+            vals = np.array([d[1] for d in diffs], dtype=np.float32)
+            thresh = float(np.mean(vals) + 2.0 * np.std(vals))
+            for t_ms, sc in diffs:
+                if sc >= thresh and t_ms - shot_boundaries_ms[-1] >= 1500:
+                    shot_boundaries_ms.append(t_ms)
+            # Top motion peaks spaced >= 4s apart
+            for t_ms, _sc in sorted(diffs, key=lambda item: item[1], reverse=True):
+                if all(abs(t_ms - p) >= 4000 for p in motion_peaks_ms):
+                    motion_peaks_ms.append(t_ms)
+                if len(motion_peaks_ms) >= 5:
+                    break
+            motion_peaks_ms.sort()
+
+        active_sets: list[ActiveSetWindow] = []
+        if archetype == "gym-workout":
+            active_sets = detect_active_sets_from_energy(motion_samples, duration_ms)
+            if active_sets:
+                motion_peaks_ms = [int((w_s.start_ms + w_s.end_ms) // 2) for w_s in active_sets]
+            if len(raw_faces) < 3 and motion_track:
+                raw_faces = motion_track
+
+        if not raw_faces:
+            raw_faces = [
+                CropKeyframe(time_ms=0, center_x=0.5, center_y=0.38, zoom=1.0),
+                CropKeyframe(time_ms=max(500, duration_ms // 2), center_x=0.5, center_y=0.38, zoom=1.04),
+            ]
+
+        code_rois: list[CodeROIBox] = []
+        if archetype == "code-screen":
+            cx, cy = 0.45, 0.48
+            if diff_accum is not None and float(np.max(diff_accum)) > 0.0:
+                y_idx, x_idx = np.unravel_index(int(np.argmax(diff_accum)), diff_accum.shape)
+                cx = round(min(max(float(x_idx) / 320.0, 0.2), 0.8), 4)
+                cy = round(min(max(float(y_idx) / 180.0, 0.2), 0.8), 4)
+            end_ms = max(1000, duration_ms)
+            code_rois.append(
+                CodeROIBox(
+                    start_ms=0,
+                    end_ms=end_ms,
+                    center_x=cx,
+                    center_y=cy,
+                    zoom=1.35,
+                    pip_corner=choose_pip_corner(cx, cy),
+                )
+            )
+
         return VisionAnalysisResult(
-            shot_boundaries_ms=[0, max(1000, duration_ms // 2)],
-            motion_peaks_ms=[max(500, duration_ms // 3)] if archetype == "gaming" else [],
-            face_track=smooth_crop_track(raw_face),
+            shot_boundaries_ms=shot_boundaries_ms,
+            motion_peaks_ms=motion_peaks_ms,
+            face_track=smooth_crop_track(raw_faces),
             code_rois=code_rois,
+            active_sets=active_sets,
         )
+
+    async def analyze(self, media_path: str, *, archetype: str) -> VisionAnalysisResult:
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            if archetype == "gym-workout":
+                return await ffmpeg_gym_motion_fallback(media_path, self._runner)
+            return await ffmpeg_scdet_fallback(media_path, self._runner)
+
+        return await asyncio.to_thread(self._analyze_sync, media_path, archetype=archetype)
 
     async def unload(self) -> None:
         return None

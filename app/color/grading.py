@@ -5,13 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.core.security import validate_filter_text
+from app.core.security import escape_ffmpeg_filter_path, validate_filter_text
 
 LUT_PRESETS: dict[str, tuple[float, float, float]] = {
     "neutral_clean": (1.0, 1.0, 1.0),
     "warm_talking_head": (1.06, 1.0, 0.94),
     "gaming_punch": (1.04, 1.03, 1.02),
     "crisp_screen": (0.99, 1.0, 1.02),
+    "gym_grit": (1.05, 1.01, 0.96),
 }
 
 
@@ -45,7 +46,7 @@ def build_color_filter(cfg: ColorGradeConfig, *, lut_path: Path | None = None) -
     """Build sanitized FFmpeg eq + optional lut3d + colorbalance filter string."""
     parts: list[str] = []
     if lut_path is not None:
-        parts.append(f"lut3d='{lut_path.as_posix()}'")
+        parts.append(f"lut3d='{escape_ffmpeg_filter_path(lut_path)}'")
     brightness = max(-0.5, min(0.5, cfg.exposure * 0.25))
     contrast = max(0.5, min(2.0, cfg.contrast))
     saturation = max(0.0, min(2.0, cfg.saturation))
