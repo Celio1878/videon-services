@@ -33,6 +33,7 @@ from app.extras.enhancers import (
     run_webcam_matting_stage,
     synthesize_adr_voiceover_stage,
 )
+from app.extras.thumbnails import detect_thumbnail_backends, regenerate_project_thumbnail
 from app.graphics.renderer import (
     build_ass_subtitles,
     remap_cues_to_clips,
@@ -64,6 +65,10 @@ from app.models.dto import (
     ShortUpdateRequest,
     SyncRequest,
     SyncResultItem,
+    ThumbnailBackendInfo,
+    ThumbnailBackendsResponse,
+    ThumbnailRegenerateRequest,
+    ThumbnailRegenerateResponse,
     TimelineEditRequest,
 )
 from app.models.schema import (
@@ -1118,6 +1123,133 @@ def _resolve_project_delivery_dir(
         except Exception:  # noqa: BLE001
             pass
     return Path((settings.export_dir / project_id).resolve())
+
+
+@router.get("/api/thumbnails/backends", response_model=ThumbnailBackendsResponse, tags=["export"])
+async def list_thumbnail_backends() -> ThumbnailBackendsResponse:
+    raw = detect_thumbnail_backends()
+    return ThumbnailBackendsResponse(backends=[ThumbnailBackendInfo(**item) for item in raw.values()])
+
+
+@router.post(
+    "/api/projects/{project_id}/thumbnail/regenerate",
+    response_model=ThumbnailRegenerateResponse,
+    tags=["export"],
+)
+async def regenerate_thumbnail(
+    project_id: str,
+    payload: ThumbnailRegenerateRequest,
+    request: Request,
+) -> ThumbnailRegenerateResponse:
+    settings = request.app.state.settings
+    vram = request.app.state.vram_manager
+    runner = request.app.state.media_runner
+    llm_provider = request.app.state.llm_provider
+
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        video_assets = [a for a in assets if a.role != "bgm"]
+        primary_asset = next(
+            (a for a in video_assets if a.role in ("main", "screen")), video_assets[0] if video_assets else None
+        )
+        cues = list(session.exec(select(CaptionCue).where(CaptionCue.project_id == project_id)).all())
+        delivery_dir = _resolve_project_delivery_dir(session, settings, project_id, payload.output_dir)
+        session.expunge_all()
+
+    thumbs_dir = delivery_dir / "thumbnails"
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    out_png = thumbs_dir / "thumb_primary.png"
+
+    # Prefer rendered master for frame extraction if it exists, else primary source video
+    frame_source: Path | None = None
+    frame_dur_sec = 4.0
+    for candidate_name in ("longform_1440p60.mp4", "longform_1080p60.mp4"):
+        cand = delivery_dir / candidate_name
+        if cand.is_file() and cand.stat().st_size > 1000:
+            frame_source = cand
+            break
+    if frame_source is None and primary_asset is not None:
+        src_p = Path(primary_asset.source_path)
+        if src_p.is_file():
+            frame_source = src_p
+            frame_dur_sec = max(1.0, primary_asset.duration_ms / 1000.0)
+    elif primary_asset is not None and primary_asset.duration_ms > 0:
+        frame_dur_sec = max(1.0, primary_asset.duration_ms / 1000.0)
+
+    backdrop_jpg: Path | None = None
+    if frame_source is not None:
+        backdrop_jpg = await extract_video_frame_for_thumbnail(
+            frame_source,
+            thumbs_dir / "_frame.jpg",
+            runner,
+            timestamp_sec=max(0.1, frame_dur_sec * payload.frame_pct),
+        )
+
+    transcript_snippet = " ".join(c.text for c in cues[:8])
+    preset_label = "1440p 60fps" if proj.target_resolution == "1440p60" else "1080p 60fps"
+    try:
+        gen_res = await regenerate_project_thumbnail(
+            vram=vram,
+            llm_provider=llm_provider,
+            settings=settings,
+            archetype=proj.archetype,
+            project_name=proj.name,
+            preset_label=preset_label,
+            transcript_text=transcript_snippet,
+            out_path=out_png,
+            backend=payload.backend,
+            user_prompt=payload.prompt,
+            user_headline=payload.headline,
+            user_badge=payload.badge,
+            theme_id=payload.theme,
+            frame_pct=payload.frame_pct,
+            overlay_text=payload.overlay_text,
+            use_ai_prompt=payload.use_ai_prompt,
+            backdrop_image_path=backdrop_jpg,
+        )
+    finally:
+        if backdrop_jpg is not None and backdrop_jpg.exists():
+            backdrop_jpg.unlink()
+
+    # Non-destructively update thumbnails/thumb_primary.png checksum in manifest.sha256.json
+    manifest_path = delivery_dir / "manifest.sha256.json"
+    manifest_data: dict[str, Any] = {"artifacts": {}}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("artifacts"), dict):
+                manifest_data = loaded
+        except Exception:  # noqa: BLE001
+            pass
+    h = hashlib.sha256()
+    with out_png.open("rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    manifest_data["artifacts"]["thumbnails/thumb_primary.png"] = {
+        "sha256": h.hexdigest(),
+        "size_bytes": out_png.stat().st_size,
+    }
+    manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+
+    rel = "thumbnails/thumb_primary.png"
+    url = f"/api/projects/{project_id}/exports/{rel}"
+    return ThumbnailRegenerateResponse(
+        project_id=project_id,
+        relpath=rel,
+        url=url,
+        delivery_dir=str(delivery_dir),
+        backend_requested=gen_res.backend_requested,
+        backend_used=gen_res.backend_used,
+        fallback_reason=gen_res.fallback_reason,
+        headline=gen_res.headline,
+        badge=gen_res.badge,
+        prompt_used=gen_res.prompt_used,
+        width=gen_res.width,
+        height=gen_res.height,
+    )
 
 
 @router.get("/api/exports/directories", response_model=ExportDirectoryBrowseResponse, tags=["export"])

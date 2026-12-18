@@ -319,6 +319,131 @@ def test_custom_output_dir_directory_browser_and_non_destructive_export(
     assert dl.status_code == 200
 
 
+def test_ai_thumbnail_backends_regeneration_and_fallback(
+    client: TestClient, tmp_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    from app.extras import thumbnails as thumb_mod
+
+    b_res = client.get("/api/thumbnails/backends")
+    assert b_res.status_code == 200
+    ids = [b["id"] for b in b_res.json()["backends"]]
+    assert ids == ["video_frame", "sana_sprint", "flux_schnell_nf4"]
+
+    src = tmp_settings.media_roots[0] / "thumb_demo.mkv"
+    src.write_bytes(b"video-bytes")
+    proj = client.post("/api/projects", json={"name": "ThumbDemo", "archetype": "code-screen"}).json()
+    client.post(f"/api/projects/{proj['id']}/scan", json={"paths": [str(src)]})
+
+    # 1. Auto / video_frame generation works even before Render & Export
+    r1 = client.post(
+        f"/api/projects/{proj['id']}/thumbnail/regenerate",
+        json={"backend": "auto", "theme": "code_terminal", "frame_pct": 0.4},
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["width"] == 1280 and d1["height"] == 720
+    assert d1["backend_used"] in ("video_frame", "sana_sprint")
+    assert "AI Hook" in d1["headline"]
+    thumb_path = Path(d1["delivery_dir"]) / d1["relpath"]
+    assert thumb_path.is_file()
+    with Image.open(thumb_path) as im:
+        assert im.size == (1280, 720)
+
+    # 2. Requesting sana_sprint when diffusers isn't installed falls back gracefully without 500
+    monkeypatch.setattr(
+        thumb_mod,
+        "detect_thumbnail_backends",
+        lambda: {
+            "video_frame": {
+                "id": "video_frame",
+                "available": True,
+                "cuda_ready": True,
+                "license": "Apache-2.0",
+                "label": "vf",
+                "vram_gb": 0.0,
+            },
+            "sana_sprint": {
+                "id": "sana_sprint",
+                "available": False,
+                "cuda_ready": False,
+                "license": "Apache-2.0",
+                "label": "sana",
+                "vram_gb": 3.5,
+            },
+            "flux_schnell_nf4": {
+                "id": "flux_schnell_nf4",
+                "available": False,
+                "cuda_ready": False,
+                "license": "Apache-2.0",
+                "label": "flux",
+                "vram_gb": 6.2,
+            },
+        },
+    )
+    r2 = client.post(
+        f"/api/projects/{proj['id']}/thumbnail/regenerate",
+        json={"backend": "sana_sprint", "headline": "Custom AI Cover"},
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["backend_used"] == "video_frame_fallback"
+    assert d2["fallback_reason"] is not None
+    assert d2["headline"] == "Custom AI Cover"
+
+    # 3. Mocked Diffusers backend runs through VRAM stage manager and writes 1280x720 PNG
+    monkeypatch.setattr(
+        thumb_mod,
+        "detect_thumbnail_backends",
+        lambda: {
+            "video_frame": {
+                "id": "video_frame",
+                "available": True,
+                "cuda_ready": True,
+                "license": "Apache-2.0",
+                "label": "vf",
+                "vram_gb": 0.0,
+            },
+            "sana_sprint": {
+                "id": "sana_sprint",
+                "available": True,
+                "cuda_ready": True,
+                "license": "Apache-2.0",
+                "label": "sana",
+                "vram_gb": 3.5,
+            },
+            "flux_schnell_nf4": {
+                "id": "flux_schnell_nf4",
+                "available": True,
+                "cuda_ready": True,
+                "license": "Apache-2.0",
+                "label": "flux",
+                "vram_gb": 6.2,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        thumb_mod,
+        "_run_diffusers_thumbnail_sync",
+        lambda **_kw: Image.new("RGB", (1024, 576), (24, 48, 96)),
+    )
+    r3 = client.post(
+        f"/api/projects/{proj['id']}/thumbnail/regenerate",
+        json={"backend": "sana_sprint", "prompt": "Neon cyberpunk desk", "overlay_text": False},
+    )
+    assert r3.status_code == 200
+    assert r3.json()["backend_used"] == "sana_sprint"
+    assert r3.json()["prompt_used"] == "Neon cyberpunk desk"
+
+    # 4. Escaping output_dir rejected with 403
+    esc = client.post(
+        f"/api/projects/{proj['id']}/thumbnail/regenerate",
+        json={"output_dir": str(tmp_settings.export_dir.parent / "outside")},
+    )
+    assert esc.status_code == 403
+
+
 @pytest.mark.media
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

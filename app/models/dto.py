@@ -193,3 +193,43 @@ class PairingCompleteRequest(BaseModel):
 class PairingCompleteResponse(BaseModel):
     device_id: str
     device_token: str
+
+
+class ThumbnailBackendInfo(BaseModel):
+    id: str
+    available: bool
+    cuda_ready: bool
+    license: str
+    label: str
+    vram_gb: float = 0.0
+
+
+class ThumbnailBackendsResponse(BaseModel):
+    backends: list[ThumbnailBackendInfo]
+
+
+class ThumbnailRegenerateRequest(BaseModel):
+    backend: Literal["auto", "video_frame", "sana_sprint", "flux_schnell_nf4"] = "auto"
+    prompt: str = Field(default="", max_length=400)
+    headline: str = Field(default="", max_length=90)
+    badge: str = Field(default="", max_length=36)
+    theme: Literal["cinema_amber", "neon_gaming", "code_terminal", "warm_studio", "gym_grit"] | None = None
+    frame_pct: float = Field(default=0.25, ge=0.0, le=0.95)
+    overlay_text: bool = True
+    use_ai_prompt: bool = True
+    output_dir: str | None = None
+
+
+class ThumbnailRegenerateResponse(BaseModel):
+    project_id: str
+    relpath: str
+    url: str
+    delivery_dir: str
+    backend_requested: str
+    backend_used: str
+    fallback_reason: str | None = None
+    headline: str
+    badge: str
+    prompt_used: str
+    width: int
+    height: int

@@ -102,6 +102,22 @@ class FakeSTTProvider:
             silences=[SilenceInterval(1050, 1700)],
         )
 
+    async def plan_thumbnail(
+        self,
+        *,
+        archetype: str,
+        project_name: str,
+        transcript_text: str,
+        user_prompt: str,
+        language: str,
+    ) -> dict[str, Any]:
+        return {
+            "headline": f"{project_name} // AI Hook",
+            "badge": f"VIDEON // {archetype.upper()}",
+            "visual_prompt": user_prompt.strip() or f"Cinematic dark studio backdrop for {archetype}, no text",
+            "frame_pct": 0.35,
+        }
+
     async def unload(self) -> None:
         self.unloaded = True
 
@@ -128,6 +144,22 @@ class FakeVisionAnalyzer:
             if archetype == "gym-workout"
             else [],
         )
+
+    async def plan_thumbnail(
+        self,
+        *,
+        archetype: str,
+        project_name: str,
+        transcript_text: str,
+        user_prompt: str,
+        language: str,
+    ) -> dict[str, Any]:
+        return {
+            "headline": f"{project_name} // AI Hook",
+            "badge": f"VIDEON // {archetype.upper()}",
+            "visual_prompt": user_prompt.strip() or f"Cinematic dark studio backdrop for {archetype}, no text",
+            "frame_pct": 0.35,
+        }
 
     async def unload(self) -> None:
         self.unloaded = True
@@ -174,6 +206,22 @@ class FakeLLMProvider:
                 )
             ],
         )
+
+    async def plan_thumbnail(
+        self,
+        *,
+        archetype: str,
+        project_name: str,
+        transcript_text: str,
+        user_prompt: str,
+        language: str,
+    ) -> dict[str, Any]:
+        return {
+            "headline": f"{project_name} // AI Hook",
+            "badge": f"VIDEON // {archetype.upper()}",
+            "visual_prompt": user_prompt.strip() or f"Cinematic dark studio backdrop for {archetype}, no text",
+            "frame_pct": 0.35,
+        }
 
     async def unload(self) -> None:
         self.unloaded = True

@@ -913,6 +913,215 @@
         "title": "SyncResultItem",
         "type": "object"
       },
+      "ThumbnailBackendInfo": {
+        "properties": {
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "cuda_ready": {
+            "title": "Cuda Ready",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "license": {
+            "title": "License",
+            "type": "string"
+          },
+          "vram_gb": {
+            "default": 0.0,
+            "title": "Vram Gb",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "available",
+          "cuda_ready",
+          "license",
+          "label"
+        ],
+        "title": "ThumbnailBackendInfo",
+        "type": "object"
+      },
+      "ThumbnailBackendsResponse": {
+        "properties": {
+          "backends": {
+            "items": {
+              "$ref": "#/components/schemas/ThumbnailBackendInfo"
+            },
+            "title": "Backends",
+            "type": "array"
+          }
+        },
+        "required": [
+          "backends"
+        ],
+        "title": "ThumbnailBackendsResponse",
+        "type": "object"
+      },
+      "ThumbnailRegenerateRequest": {
+        "properties": {
+          "backend": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "video_frame",
+              "sana_sprint",
+              "flux_schnell_nf4"
+            ],
+            "title": "Backend",
+            "type": "string"
+          },
+          "badge": {
+            "default": "",
+            "maxLength": 36,
+            "title": "Badge",
+            "type": "string"
+          },
+          "frame_pct": {
+            "default": 0.25,
+            "maximum": 0.95,
+            "minimum": 0.0,
+            "title": "Frame Pct",
+            "type": "number"
+          },
+          "headline": {
+            "default": "",
+            "maxLength": 90,
+            "title": "Headline",
+            "type": "string"
+          },
+          "output_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Dir"
+          },
+          "overlay_text": {
+            "default": true,
+            "title": "Overlay Text",
+            "type": "boolean"
+          },
+          "prompt": {
+            "default": "",
+            "maxLength": 400,
+            "title": "Prompt",
+            "type": "string"
+          },
+          "theme": {
+            "anyOf": [
+              {
+                "enum": [
+                  "cinema_amber",
+                  "neon_gaming",
+                  "code_terminal",
+                  "warm_studio",
+                  "gym_grit"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Theme"
+          },
+          "use_ai_prompt": {
+            "default": true,
+            "title": "Use Ai Prompt",
+            "type": "boolean"
+          }
+        },
+        "title": "ThumbnailRegenerateRequest",
+        "type": "object"
+      },
+      "ThumbnailRegenerateResponse": {
+        "properties": {
+          "backend_requested": {
+            "title": "Backend Requested",
+            "type": "string"
+          },
+          "backend_used": {
+            "title": "Backend Used",
+            "type": "string"
+          },
+          "badge": {
+            "title": "Badge",
+            "type": "string"
+          },
+          "delivery_dir": {
+            "title": "Delivery Dir",
+            "type": "string"
+          },
+          "fallback_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback Reason"
+          },
+          "headline": {
+            "title": "Headline",
+            "type": "string"
+          },
+          "height": {
+            "title": "Height",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "prompt_used": {
+            "title": "Prompt Used",
+            "type": "string"
+          },
+          "relpath": {
+            "title": "Relpath",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          },
+          "width": {
+            "title": "Width",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id",
+          "relpath",
+          "url",
+          "delivery_dir",
+          "backend_requested",
+          "backend_used",
+          "headline",
+          "badge",
+          "prompt_used",
+          "width",
+          "height"
+        ],
+        "title": "ThumbnailRegenerateResponse",
+        "type": "object"
+      },
       "TimelineEditRequest": {
         "properties": {
           "accepted": {
@@ -2024,6 +2233,58 @@
         ]
       }
     },
+    "/api/projects/{project_id}/thumbnail/regenerate": {
+      "post": {
+        "operationId": "regenerate_thumbnail_api_projects__project_id__thumbnail_regenerate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThumbnailRegenerateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThumbnailRegenerateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Regenerate Thumbnail",
+        "tags": [
+          "export"
+        ]
+      }
+    },
     "/api/projects/{project_id}/timeline": {
       "get": {
         "operationId": "get_timeline_api_projects__project_id__timeline_get",
@@ -2261,6 +2522,27 @@
         "summary": "Update Short",
         "tags": [
           "shorts"
+        ]
+      }
+    },
+    "/api/thumbnails/backends": {
+      "get": {
+        "operationId": "list_thumbnail_backends_api_thumbnails_backends_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThumbnailBackendsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Thumbnail Backends",
+        "tags": [
+          "export"
         ]
       }
     },
