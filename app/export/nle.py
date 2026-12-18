@@ -152,7 +152,7 @@ def export_fcpxml(
             id=rid,
             name=Path(asset.source_path).name,
             src=Path(asset.source_path).as_uri(),
-            hasVideo="1",
+            hasVideo="0" if (asset.role == "bgm" or asset.width == 0) else "1",
             hasAudio="1",
             format="r1",
         )
@@ -247,17 +247,21 @@ def export_mlt(
     return out_path
 
 
-def write_delivery_manifest(delivery_dir: Path) -> Path:
+def write_delivery_manifest(delivery_dir: Path, *, ignore_relpaths: set[str] | None = None) -> Path:
     """Compute SHA-256 checksums for every exported artifact in `delivery_dir`."""
     entries: dict[str, dict[str, Any]] = {}
+    ignored = ignore_relpaths or set()
     for path in sorted(delivery_dir.rglob("*")):
         if not path.is_file() or path.name == "manifest.sha256.json":
+            continue
+        rel = path.relative_to(delivery_dir).as_posix()
+        if rel in ignored:
             continue
         h = hashlib.sha256()
         with path.open("rb") as f:
             while chunk := f.read(65536):
                 h.update(chunk)
-        entries[path.relative_to(delivery_dir).as_posix()] = {
+        entries[rel] = {
             "sha256": h.hexdigest(),
             "size_bytes": path.stat().st_size,
         }

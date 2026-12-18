@@ -12,7 +12,7 @@ from pathlib import Path
 import segno
 
 _FORBIDDEN_SHELL_CHARS = re.compile(r"[;&|`$><\r\n\x00]")
-_SAFE_FILTER_TEXT = re.compile(r"^[A-Za-z0-9_.,:=+\-*/\s'\"()\[\]%#\\]+$")
+_SAFE_FILTER_TEXT = re.compile(r"^[\w.,:=+\-*/\s'\"()\[\]%#\\]+$")
 
 
 def escape_ffmpeg_filter_path(path: Path) -> str:
@@ -70,7 +70,7 @@ def validate_filter_text(expr: str) -> str:
 
 def validate_complex_filtergraph(expr: str) -> str:
     """Validate a multi-chain FFmpeg filter_complex graph allowing `;` strictly before `[pad]`."""
-    stripped = re.sub(r";(?=\[)", ",", expr)
+    stripped = re.sub(r";(?=(?:\[|anullsrc=))", ",", expr)
     validate_filter_text(stripped)
     return expr
 

@@ -9,7 +9,6 @@ from app.audio.mastering import (
     AudioMasteringConfig,
     build_gym_bgm_mix_chains,
     build_gym_sfx_bed_filter,
-    build_sidechain_ducking_filter,
     build_voice_master_filter,
 )
 from app.color.grading import ColorGradeConfig, build_color_filter
@@ -34,6 +33,7 @@ class ClipSegmentSpec:
     source_width: int = 0
     source_height: int = 0
     has_audio: bool = True
+    audio_track_count: int = 1
 
 
 @dataclass(frozen=True)
@@ -80,6 +80,21 @@ def _build_vcodec_args(caps: FFmpegCapabilities) -> list[str]:
     return ["-c:v", "libx264", "-preset", "medium", "-crf", "18"]
 
 
+def _is_approx_16_9(w: int, h: int) -> bool:
+    if w <= 0 or h <= 0:
+        return True
+    return abs((w / h) - (16.0 / 9.0)) <= 0.04
+
+
+def _landscape_scale_expr(src_w: int, src_h: int, target_w: int, target_h: int, scaler: str) -> str:
+    if _is_approx_16_9(src_w, src_h):
+        return f"scale={target_w}:{target_h}:flags={scaler}"
+    return (
+        f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags={scaler},"
+        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2"
+    )
+
+
 def _build_scale_chain(
     *,
     target_w: int,
@@ -120,7 +135,14 @@ def _build_scale_chain(
             f"[p_bg_blur][p_fg_fit]overlay=(W-w)/2:(H-h)/2{out_pad}",
         ]
 
-    return [f"{in_pad}scale={target_w}:{target_h}:flags={scaler}{out_pad}"]
+    scale_expr = _landscape_scale_expr(
+        spec.source_width or 1920,
+        spec.source_height or 1080,
+        target_w,
+        target_h,
+        scaler,
+    )
+    return [f"{in_pad}{scale_expr}{out_pad}"]
 
 
 class FFmpegFiltergraphBuilder:
@@ -131,7 +153,7 @@ class FFmpegFiltergraphBuilder:
         target_w, target_h = (
             (2560, 1440) if spec.preset == "1440p60" else (1080, 1920) if spec.preset == "9x16_60fps" else (1920, 1080)
         )
-        scaler = "spline36" if spec.archetype == "code-screen" else "lanczos"
+        scaler = "spline" if spec.archetype == "code-screen" else "lanczos"
         cas_strength = "0.35" if spec.archetype == "code-screen" else "0.25"
         color_expr = build_color_filter(spec.color, lut_path=spec.lut_path)
         is_gym = spec.archetype == "gym-workout"
@@ -167,7 +189,15 @@ class FFmpegFiltergraphBuilder:
                     f"crop={target_w}:{target_h}:x='max(0,min(iw-{target_w},(iw-{target_w})*{cx:.3f}))':y='(ih-{target_h})/2'"
                 )
             else:
-                vf_parts.append(f"scale={target_w}:{target_h}:flags={scaler}")
+                vf_parts.append(
+                    _landscape_scale_expr(
+                        spec.source_width or 1920,
+                        spec.source_height or 1080,
+                        target_w,
+                        target_h,
+                        scaler,
+                    )
+                )
                 vf_parts.append(f"cas=strength={cas_strength}")
 
             vf_parts.append("fps=60")
@@ -226,17 +256,17 @@ class FFmpegFiltergraphBuilder:
 
         overlay_start_idx = len(video_inputs) + (1 if bgm_idx is not None else 0)
         for png_path, _ov_s, _ov_e in spec.overlay_pngs if has_overlays else ():
-            extra_inputs.extend(["-loop", "1", "-i", str(png_path)])
+            extra_inputs.extend(["-i", str(png_path)])
 
-        clips_have_audio = spec.has_audio and all(c.has_audio for c in spec.clips) if has_edl_clips else spec.has_audio
+        clips_have_audio = any(c.has_audio for c in spec.clips) if has_edl_clips else spec.has_audio
         already_scaled = False
         if has_edl_clips:
             multi_source = len(video_inputs) > 1
             concat_inputs: list[str] = []
             for idx, clip in enumerate(spec.clips):
                 in_idx = video_index_map.get(clip.source_path, 0) if clip.source_path is not None else 0
-                c_w = clip.source_width or spec.source_width
-                c_h = clip.source_height or spec.source_height
+                c_w = clip.source_width or spec.source_width or 1920
+                c_h = clip.source_height or spec.source_height or 1080
                 s_sec = max(0.0, clip.source_in_ms / 1000.0)
                 e_sec = max(s_sec + 0.1, clip.source_out_ms / 1000.0)
                 v_tag = f"[cv{idx}]"
@@ -254,7 +284,7 @@ class FFmpegFiltergraphBuilder:
                             f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2"
                         )
                     else:
-                        norm_expr = f",scale={target_w}:{target_h}:flags={scaler}"
+                        norm_expr = f",{_landscape_scale_expr(c_w, c_h, target_w, target_h, scaler)}"
                     already_scaled = True
                 else:
                     norm_expr = f",scale={spec.source_width}:{spec.source_height}:flags={scaler}" if z > 1.01 else ""
@@ -266,10 +296,32 @@ class FFmpegFiltergraphBuilder:
                 concat_inputs.append(v_tag)
                 if clips_have_audio:
                     a_tag = f"[ca{idx}]"
-                    fc_chains.append(
-                        f"[{in_idx}:a]atrim=start={s_sec:.3f}:end={e_sec:.3f},asetpts=PTS-STARTPTS,"
-                        f"aformat=sample_rates=48000:channel_layouts=stereo{a_tag}"
-                    )
+                    if clip.has_audio and clip.audio_track_count >= 2:
+                        ratio = max(2.0, min(12.0, abs(spec.audio.game_ducking_db) * 0.6))
+                        fc_chains.append(
+                            f"[{in_idx}:a:0]atrim=start={s_sec:.3f}:end={e_sec:.3f},asetpts=PTS-STARTPTS,"
+                            f"aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[cmic_sc_{idx}][cmic_mix_{idx}]"
+                        )
+                        fc_chains.append(
+                            f"[{in_idx}:a:1]atrim=start={s_sec:.3f}:end={e_sec:.3f},asetpts=PTS-STARTPTS,"
+                            f"aformat=sample_rates=48000:channel_layouts=stereo[cgame_{idx}]"
+                        )
+                        fc_chains.append(
+                            f"[cgame_{idx}][cmic_sc_{idx}]sidechaincompress=threshold=0.03:ratio={ratio:.1f}:attack=25:release=250[cduck_{idx}]"
+                        )
+                        fc_chains.append(
+                            f"[cduck_{idx}][cmic_mix_{idx}]amix=inputs=2:duration=first:normalize=0{a_tag}"
+                        )
+                    elif clip.has_audio:
+                        fc_chains.append(
+                            f"[{in_idx}:a]atrim=start={s_sec:.3f}:end={e_sec:.3f},asetpts=PTS-STARTPTS,"
+                            f"aformat=sample_rates=48000:channel_layouts=stereo{a_tag}"
+                        )
+                    else:
+                        dur_sec = max(0.1, e_sec - s_sec)
+                        fc_chains.append(
+                            f"anullsrc=r=48000:cl=stereo,atrim=duration={dur_sec:.3f},asetpts=PTS-STARTPTS{a_tag}"
+                        )
                     concat_inputs.append(a_tag)
             a_streams = 1 if clips_have_audio else 0
             out_pads = "[v_base][a_base]" if clips_have_audio else "[v_base]"
@@ -280,10 +332,13 @@ class FFmpegFiltergraphBuilder:
             v_cur = "[0:v]"
             a_cur = "[0:a]"
             if has_multitrack_audio:
-                duck_expr = (
-                    build_sidechain_ducking_filter(spec.audio).replace("[1:a]", "[0:a:0]").replace("[0:a]", "[0:a:1]")
+                ratio = max(2.0, min(12.0, abs(spec.audio.game_ducking_db) * 0.6))
+                fc_chains.append("[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[mic_sc][mic_mix]")
+                fc_chains.append("[0:a:1]aformat=sample_rates=48000:channel_layouts=stereo[game_norm]")
+                fc_chains.append(
+                    f"[game_norm][mic_sc]sidechaincompress=threshold=0.03:ratio={ratio:.1f}:attack=25:release=250[ducked]"
                 )
-                fc_chains.append(f"{duck_expr}[a_ducked]")
+                fc_chains.append("[ducked][mic_mix]amix=inputs=2:duration=first:normalize=0[a_ducked]")
                 a_cur = "[a_ducked]"
 
         if not already_scaled:
@@ -315,7 +370,7 @@ class FFmpegFiltergraphBuilder:
                 e_sec = max(s_sec + 0.5, ov_e / 1000.0)
                 next_pad = f"[v_ov_{idx}]"
                 fc_chains.append(
-                    f"{v_cur}[{idx}:v]overlay=0:0:shortest=1:enable='between(t,{s_sec:.2f},{e_sec:.2f})'{next_pad}"
+                    f"{v_cur}[{idx}:v]overlay=0:0:eof_action=repeat:enable='between(t,{s_sec:.2f},{e_sec:.2f})'{next_pad}"
                 )
                 v_cur = next_pad
 

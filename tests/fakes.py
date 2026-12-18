@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from app.ingest.runner import FFmpegCapabilities, MediaRunResult
@@ -65,7 +66,13 @@ class FakeMediaRunner:
             ],
         }
 
-    async def run_ffmpeg(self, args: list[str], timeout_sec: float = 1800.0) -> MediaRunResult:
+    async def run_ffmpeg(
+        self,
+        args: list[str],
+        timeout_sec: float = 1800.0,
+        on_process_start: Callable[[Any], None] | None = None,
+        on_process_end: Callable[[Any], None] | None = None,
+    ) -> MediaRunResult:
         self.commands.append(args)
         return MediaRunResult(returncode=0, stdout="", stderr="ok")
 

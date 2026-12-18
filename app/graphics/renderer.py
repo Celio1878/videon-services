@@ -6,9 +6,23 @@ import html
 import json
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
-from app.models.schema import CaptionCue, OverlayElement
+from app.models.schema import CaptionCue, OverlayElement, TimelineClip
+
+
+def _load_overlay_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    for font_path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ):
+        p = Path(font_path)
+        if p.exists():
+            try:
+                return ImageFont.truetype(str(p), size=size)
+            except OSError:
+                pass
+    return ImageFont.load_default()
 
 
 def _ass_time(ms: int) -> str:
@@ -31,8 +45,17 @@ def build_ass_subtitles(
     language: str = "pt-BR",
 ) -> str:
     """Compile word-level active-highlight ASS subtitles natively at 2560x1440 or 1080x1920."""
-    font_size = 76 if width >= 2560 else 64
-    margin_v = 110 if width >= 2560 else 280  # 9:16 safe-zone above Shorts UI
+    is_portrait = height > width
+    if is_portrait:
+        font_size = 64
+        margin_v = 280  # 9:16 safe-zone above Shorts UI
+    elif width >= 2560:
+        font_size = 76
+        margin_v = 110
+    else:
+        scale = height / 1440.0
+        font_size = max(44, int(round(76 * scale)))
+        margin_v = max(60, int(round(110 * scale)))
     primary = "&H0012B5F5" if theme == "bold-amber" else "&H00FFFFFF"
     header = "\n".join(
         [
@@ -69,6 +92,95 @@ def build_ass_subtitles(
     return header + "\n" + "\n".join(events) + "\n"
 
 
+def _shift_cue_words(words_json: str, *, clip_in: int, clip_out: int, offset_ms: int) -> str:
+    words = json.loads(words_json or "[]")
+    shifted: list[dict[str, object]] = []
+    for w in words:
+        w_s = int(w["start_ms"])
+        w_e = int(w["end_ms"])
+        if w_e <= clip_in or w_s >= clip_out:
+            continue
+        ns = max(0, offset_ms + max(clip_in, w_s) - clip_in)
+        ne = max(ns + 10, offset_ms + min(clip_out, w_e) - clip_in)
+        shifted.append({"text": w["text"], "start_ms": ns, "end_ms": ne})
+    return json.dumps(shifted)
+
+
+def remap_cues_to_clips(cues: list[CaptionCue], clips: list[TimelineClip]) -> list[CaptionCue]:
+    """Remap source-time CaptionCues onto the assembled EDL timeline after cuts."""
+    enabled_clips = sorted(
+        [c for c in clips if c.enabled and c.source_out_ms > c.source_in_ms],
+        key=lambda c: c.timeline_start_ms,
+    )
+    if not cues or not enabled_clips:
+        return cues
+
+    remapped: list[CaptionCue] = []
+    t_cursor = 0
+    for clip in enabled_clips:
+        clip_dur = clip.source_out_ms - clip.source_in_ms
+        for cue in cues:
+            if cue.end_ms <= clip.source_in_ms or cue.start_ms >= clip.source_out_ms:
+                continue
+            ov_s = max(clip.source_in_ms, cue.start_ms)
+            ov_e = min(clip.source_out_ms, cue.end_ms)
+            if ov_e <= ov_s:
+                continue
+            new_s = t_cursor + (ov_s - clip.source_in_ms)
+            new_e = max(new_s + 50, t_cursor + (ov_e - clip.source_in_ms))
+            remapped.append(
+                CaptionCue(
+                    project_id=cue.project_id,
+                    language=cue.language,
+                    start_ms=new_s,
+                    end_ms=new_e,
+                    text=cue.text,
+                    translated_text=cue.translated_text,
+                    words_json=_shift_cue_words(
+                        cue.words_json,
+                        clip_in=clip.source_in_ms,
+                        clip_out=clip.source_out_ms,
+                        offset_ms=t_cursor,
+                    ),
+                )
+            )
+        t_cursor += clip_dur
+    return remapped or cues
+
+
+def slice_cues_for_window(cues: list[CaptionCue], start_ms: int, end_ms: int) -> list[CaptionCue]:
+    """Filter and shift CaptionCues into [0, end_ms - start_ms] for `-ss` trimmed Shorts."""
+    if not cues or end_ms <= start_ms:
+        return []
+    sliced: list[CaptionCue] = []
+    for cue in cues:
+        if cue.end_ms <= start_ms or cue.start_ms >= end_ms:
+            continue
+        ov_s = max(start_ms, cue.start_ms)
+        ov_e = min(end_ms, cue.end_ms)
+        if ov_e <= ov_s:
+            continue
+        new_s = max(0, ov_s - start_ms)
+        new_e = max(new_s + 50, ov_e - start_ms)
+        sliced.append(
+            CaptionCue(
+                project_id=cue.project_id,
+                language=cue.language,
+                start_ms=new_s,
+                end_ms=new_e,
+                text=cue.text,
+                translated_text=cue.translated_text,
+                words_json=_shift_cue_words(
+                    cue.words_json,
+                    clip_in=start_ms,
+                    clip_out=end_ms,
+                    offset_ms=0,
+                ),
+            )
+        )
+    return sliced
+
+
 def render_overlay_card_assets(
     overlay: OverlayElement,
     *,
@@ -86,28 +198,49 @@ def render_overlay_card_assets(
     svg_path = out_dir / f"{overlay.id}.svg"
     png_path = out_dir / f"{overlay.id}.png"
 
+    scale = canvas_height / 1440.0
+    x0 = max(24, int(round(80 * scale)))
+    box_w = max(360, int(round(920 * scale)))
+    box_h = max(90, int(round(170 * scale)))
+    y0 = max(20, canvas_height - int(round(260 * scale)))
+    radius = max(8, int(round(20 * scale)))
+    stroke_w = max(2, int(round(4 * scale)))
+    text_x = x0 + max(16, int(round(40 * scale)))
+    title_size = max(18, int(round(38 * scale)))
+    body_size = max(14, int(round(26 * scale)))
+
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{canvas_width}" height="{canvas_height}" '
         f'viewBox="0 0 {canvas_width} {canvas_height}">\n'
-        f'  <rect x="80" y="{canvas_height - 260}" width="920" height="170" rx="20" '
-        f'fill="#090B12" fill-opacity="0.90" stroke="#F59E0B" stroke-width="4"/>\n'
-        f'  <text x="120" y="{canvas_height - 190}" fill="#F59E0B" font-size="38" font-family="sans-serif" '
-        f'font-weight="bold">{safe_title}</text>\n'
-        f'  <text x="120" y="{canvas_height - 135}" fill="#E2E8F0" font-size="26" font-family="monospace">'
-        f"{safe_body}</text>\n"
+        f'  <rect x="{x0}" y="{y0}" width="{box_w}" height="{box_h}" rx="{radius}" '
+        f'fill="#090B12" fill-opacity="0.90" stroke="#F59E0B" stroke-width="{stroke_w}"/>\n'
+        f'  <text x="{text_x}" y="{y0 + int(round(70 * scale))}" fill="#F59E0B" font-size="{title_size}" '
+        f'font-family="sans-serif" font-weight="bold">{safe_title}</text>\n'
+        f'  <text x="{text_x}" y="{y0 + int(round(125 * scale))}" fill="#E2E8F0" font-size="{body_size}" '
+        f'font-family="monospace">{safe_body}</text>\n'
         f"</svg>\n"
     )
     svg_path.write_text(svg, encoding="utf-8")
 
-    # Deterministic alpha-channel PNG via Pillow
+    # Deterministic alpha-channel PNG via Pillow with TrueType typography
     img = Image.new("RGBA", (canvas_width, canvas_height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    y0 = canvas_height - 260
+    title_font = _load_overlay_font(title_size)
+    body_font = _load_overlay_font(body_size)
     draw.rounded_rectangle(
-        [80, y0, 1000, y0 + 170], radius=20, fill=(9, 11, 18, 230), outline=(245, 158, 11, 255), width=4
+        [x0, y0, x0 + box_w, y0 + box_h],
+        radius=radius,
+        fill=(9, 11, 18, 230),
+        outline=(245, 158, 11, 255),
+        width=stroke_w,
     )
-    draw.text((120, y0 + 48), overlay.title[:80], fill=(245, 158, 11, 255))
+    draw.text(
+        (text_x, y0 + max(14, int(round(36 * scale)))),
+        overlay.title[:80],
+        fill=(245, 158, 11, 255),
+        font=title_font,
+    )
     if body:
-        draw.text((120, y0 + 104), body[:100], fill=(226, 232, 240, 255))
+        draw.text((text_x, y0 + max(48, int(round(98 * scale)))), body[:100], fill=(226, 232, 240, 255), font=body_font)
     img.save(png_path, format="PNG")
     return svg_path, png_path

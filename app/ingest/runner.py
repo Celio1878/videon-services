@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -35,7 +36,13 @@ class MediaRunner(Protocol):
     """Protocol for executing FFmpeg/FFprobe commands safely (`shell=False`)."""
 
     async def probe(self, path: str) -> dict[str, Any]: ...
-    async def run_ffmpeg(self, args: list[str], timeout_sec: float = 1800.0) -> MediaRunResult: ...
+    async def run_ffmpeg(
+        self,
+        args: list[str],
+        timeout_sec: float = 1800.0,
+        on_process_start: Callable[[Any], None] | None = None,
+        on_process_end: Callable[[Any], None] | None = None,
+    ) -> MediaRunResult: ...
     def capabilities(self) -> FFmpegCapabilities: ...
 
 
@@ -157,7 +164,13 @@ class SubprocessFFmpegRunner:
         parsed: dict[str, Any] = json.loads(stdout.decode("utf-8"))
         return parsed
 
-    async def run_ffmpeg(self, args: list[str], timeout_sec: float = 1800.0) -> MediaRunResult:
+    async def run_ffmpeg(
+        self,
+        args: list[str],
+        timeout_sec: float = 1800.0,
+        on_process_start: Callable[[Any], None] | None = None,
+        on_process_end: Callable[[Any], None] | None = None,
+    ) -> MediaRunResult:
         sanitized = sanitize_ffmpeg_command(args)
         proc = await asyncio.create_subprocess_exec(
             self._ffmpeg,
@@ -167,12 +180,19 @@ class SubprocessFFmpegRunner:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        if on_process_start is not None:
+            on_process_start(proc)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        finally:
+            if on_process_end is not None:
+                on_process_end(proc)
         res = MediaRunResult(
             returncode=proc.returncode or 0,
             stdout=stdout.decode("utf-8", "replace"),
             stderr=stderr.decode("utf-8", "replace"),
         )
         if res.returncode != 0:
-            raise RuntimeError(f"ffmpeg exited with {res.returncode}: {res.stderr[-400:]}")
+            err_tail = res.stderr.strip()[-1200:]
+            raise RuntimeError(f"ffmpeg exited with {res.returncode}: {err_tail}")
         return res
