@@ -10,7 +10,8 @@
                   "gaming",
                   "code-screen",
                   "talking-head",
-                  "idea-pitch"
+                  "idea-pitch",
+                  "gym-workout"
                 ],
                 "type": "string"
               },
@@ -39,6 +40,60 @@
           }
         },
         "title": "DirectRequest",
+        "type": "object"
+      },
+      "ExportArtifactItem": {
+        "properties": {
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "relpath": {
+            "title": "Relpath",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "relpath",
+          "size_bytes",
+          "kind",
+          "url"
+        ],
+        "title": "ExportArtifactItem",
+        "type": "object"
+      },
+      "ExportArtifactListResponse": {
+        "properties": {
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/ExportArtifactItem"
+            },
+            "title": "Artifacts",
+            "type": "array"
+          },
+          "delivery_dir": {
+            "title": "Delivery Dir",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "delivery_dir",
+          "artifacts"
+        ],
+        "title": "ExportArtifactListResponse",
         "type": "object"
       },
       "ExportRequest": {
@@ -85,10 +140,10 @@
             "type": "boolean"
           },
           "preset": {
-            "default": "1440p60",
+            "default": "1080p60",
             "enum": [
-              "1440p60",
-              "1080p60"
+              "1080p60",
+              "1440p60"
             ],
             "title": "Preset",
             "type": "string"
@@ -195,6 +250,11 @@
       },
       "MediaAssetResponse": {
         "properties": {
+          "audio_tracks": {
+            "default": 0,
+            "title": "Audio Tracks",
+            "type": "integer"
+          },
           "container_format": {
             "title": "Container Format",
             "type": "string"
@@ -246,6 +306,17 @@
             "title": "Sync Offset Ms",
             "type": "number"
           },
+          "waveform_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waveform Path"
+          },
           "width": {
             "title": "Width",
             "type": "integer"
@@ -266,6 +337,63 @@
           "proxy_path"
         ],
         "title": "MediaAssetResponse",
+        "type": "object"
+      },
+      "MediaBrowseFile": {
+        "properties": {
+          "ext": {
+            "title": "Ext",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "root": {
+            "title": "Root",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "size_bytes",
+          "ext",
+          "root"
+        ],
+        "title": "MediaBrowseFile",
+        "type": "object"
+      },
+      "MediaBrowseResponse": {
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/MediaBrowseFile"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "roots": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Roots",
+            "type": "array"
+          }
+        },
+        "required": [
+          "roots",
+          "files"
+        ],
+        "title": "MediaBrowseResponse",
         "type": "object"
       },
       "MediaScanRequest": {
@@ -427,7 +555,8 @@
               "neutral_clean",
               "warm_talking_head",
               "gaming_punch",
-              "crisp_screen"
+              "crisp_screen",
+              "gym_grit"
             ],
             "title": "Lut Name",
             "type": "string"
@@ -470,7 +599,8 @@
               "gaming",
               "code-screen",
               "talking-head",
-              "idea-pitch"
+              "idea-pitch",
+              "gym-workout"
             ],
             "title": "Archetype",
             "type": "string"
@@ -492,10 +622,10 @@
             "type": "string"
           },
           "target_resolution": {
-            "default": "1440p60",
+            "default": "1080p60",
             "enum": [
-              "1440p60",
-              "1080p60"
+              "1080p60",
+              "1440p60"
             ],
             "title": "Target Resolution",
             "type": "string"
@@ -927,6 +1057,55 @@
         ]
       }
     },
+    "/api/media/browse": {
+      "get": {
+        "operationId": "browse_allowlisted_media_api_media_browse_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "root_index",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Root Index"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaBrowseResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Browse Allowlisted Media",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
     "/api/media/{media_id}/proxy": {
       "get": {
         "operationId": "stream_proxy_api_media__media_id__proxy_get",
@@ -962,6 +1141,50 @@
           }
         },
         "summary": "Stream Proxy",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
+    "/api/media/{media_id}/waveform": {
+      "get": {
+        "operationId": "get_waveform_api_media__media_id__waveform_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "media_id",
+            "required": true,
+            "schema": {
+              "title": "Media Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Waveform Api Media  Media Id  Waveform Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Waveform",
         "tags": [
           "ingest"
         ]
@@ -1135,6 +1358,52 @@
         ]
       }
     },
+    "/api/projects/{project_id}/assets": {
+      "get": {
+        "operationId": "list_project_assets_api_projects__project_id__assets_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/MediaAssetResponse"
+                  },
+                  "title": "Response List Project Assets Api Projects  Project Id  Assets Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Project Assets",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
     "/api/projects/{project_id}/direct": {
       "post": {
         "operationId": "run_ai_director_api_projects__project_id__direct_post",
@@ -1234,6 +1503,97 @@
           }
         },
         "summary": "Export Project",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/exports": {
+      "get": {
+        "operationId": "list_project_exports_api_projects__project_id__exports_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportArtifactListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Project Exports",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/exports/{relpath}": {
+      "get": {
+        "operationId": "download_project_export_api_projects__project_id__exports__relpath__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "relpath",
+            "required": true,
+            "schema": {
+              "title": "Relpath",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Download Project Export",
         "tags": [
           "export"
         ]
