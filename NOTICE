@@ -1,0 +1,16 @@
+VideOn Desktop Orchestrator (videon-services)
+Copyright 2026 Celio Vieira / Aldeon (https://aldeon.app)
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+Third-Party Open-Source Components & Model Attributions:
+- FFmpeg (CLI subprocess only, LGPL/GPL system binary — never statically linked)
+- OpenTimelineIO (Apache-2.0) — https://github.com/AcademySoftwareFoundation/OpenTimelineIO
+- faster-whisper (MIT) & Silero VAD (MIT)
+- Ollama (MIT) & DeepFilterNet (MIT / Apache-2.0)
+- PySceneDetect (BSD-3-Clause), OpenCV (Apache-2.0), MediaPipe (Apache-2.0), ONNX YuNet (MIT), RapidOCR (Apache-2.0)
+- MODNet (Apache-2.0) / BiRefNet (MIT) — GPL-3.0 RVM and CC-BY-NC RMBG-1.4 are explicitly excluded
+- Real-ESRGAN (BSD-3-Clause) / Practical-RIFE (MIT) / FLUX.1-schnell NF4 (Apache-2.0)
+- Kokoro-82M (Apache-2.0) & Piper Voices ONNX (MIT)

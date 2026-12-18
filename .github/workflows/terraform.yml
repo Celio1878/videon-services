@@ -1,0 +1,25 @@
+name: Terraform
+
+on:
+  push:
+    branches: [main, develop]
+    paths: ["infra/terraform/**"]
+  pull_request:
+    branches: [main, develop]
+    paths: ["infra/terraform/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check
+      - run: terraform init -backend=false
+      - run: terraform validate

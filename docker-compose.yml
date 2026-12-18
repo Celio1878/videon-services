@@ -1,0 +1,25 @@
+services:
+  videon-api:
+    build: .
+    container_name: videon-services
+    ports:
+      - "127.0.0.1:8030:8030"
+    env_file:
+      - .env
+    environment:
+      VIDEON_HOST: 0.0.0.0
+      VIDEON_PORT: "8030"
+      VIDEON_OLLAMA_BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
+      - ${VIDEON_RECORDINGS_HOST_DIR:-./data/recordings}:/app/recordings:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu, video]
+    restart: unless-stopped
