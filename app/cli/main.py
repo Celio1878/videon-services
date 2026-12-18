@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -63,6 +64,7 @@ def serve(
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8030, "--port"),
     lan: bool = typer.Option(False, "--lan", help="Bind 0.0.0.0 and enforce X-VideOn-Device HMAC pairing."),
+    reload: bool = typer.Option(False, "--reload", help="Auto-reload server when code changes."),
 ) -> None:
     """Start the local VideOn FastAPI server."""
     cfg = get_settings()
@@ -71,6 +73,12 @@ def serve(
         host = "0.0.0.0"
     cfg.host = host
     cfg.port = port
+    if reload:
+        os.environ["VIDEON_HOST"] = host
+        os.environ["VIDEON_PORT"] = str(port)
+        os.environ["VIDEON_LAN_MODE"] = "true" if lan else "false"
+        uvicorn.run("app.main:create_app", factory=True, host=host, port=port, reload=True)
+        return
     app = create_app(cfg)
     uvicorn.run(app, host=host, port=port)
 

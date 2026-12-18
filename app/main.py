@@ -6,7 +6,7 @@ import os
 import shutil
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, get_args
 
 import httpx
 from fastapi import FastAPI, Request
@@ -17,6 +17,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
 from app.api.router import router as api_router
+from app.color.grading import LUT_PRESETS
 from app.core.config import Settings, get_settings
 from app.core.db import check_db_integrity, create_db_engine, ensure_secure_dirs, init_db
 from app.core.logging import configure_logging
@@ -32,7 +33,7 @@ from app.ingest.runner import MediaRunner, SubprocessFFmpegRunner
 from app.jobs.queue import DurableJobQueue, JobEventBus
 from app.jobs.vram import RTX3070VRAMStageManager
 from app.llm.ollama import LLMProvider, OllamaDirectorProvider
-from app.models.dto import HealthResponse, ReadyResponse
+from app.models.dto import ArchetypeLiteral, HealthResponse, ReadyResponse
 from app.stt.provider import FasterWhisperSTTProvider, STTProvider
 from app.vision.analyzer import OpenCVVisionAnalyzer, VisionAnalyzer
 
@@ -202,6 +203,9 @@ def create_app(
             },
             scratch={"dir": str(cfg.scratch_dir), "max_gb": cfg.scratch_max_gb, "disk_free_gb": disk_free_gb},
             lan_mode=cfg.lan_mode,
+            supported_archetypes=list(get_args(ArchetypeLiteral)),
+            supported_luts=list(LUT_PRESETS.keys()),
+            default_resolution="1080p60",
         )
         return JSONResponse(status_code=200 if db_ok else 503, content=payload.model_dump())
 

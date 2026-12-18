@@ -63,3 +63,43 @@ def test_bilingual_stt_prompt_bias() -> None:
     p = build_initial_prompt("pt-BR", ["FastAPI", "NVENC"])
     assert "português brasileiro" in p
     assert "FastAPI" in p and "NVENC" in p
+
+
+def test_edl_toggle_cut_set_zoom_and_rerun_no_duplicates(client: TestClient, tmp_settings: Settings) -> None:
+    src = tmp_settings.media_roots[0] / "rerun_1080p.mkv"
+    src.write_bytes(b"fake-mkv-header")
+
+    proj = client.post("/api/projects", json={"name": "RerunCheck", "archetype": "talking-head"}).json()
+    client.post(f"/api/projects/{proj['id']}/scan", json={"paths": [str(src)]})
+    client.post(f"/api/projects/{proj['id']}/direct", json={"archetype": "talking-head"})
+
+    tl1 = client.get(f"/api/projects/{proj['id']}/timeline").json()
+    initial_words = len(tl1["words"])
+    initial_shorts = len(client.get(f"/api/projects/{proj['id']}/shorts").json())
+
+    # toggle_cut & set_zoom must update the cloned revision's rows
+    active_tl = tl1
+    if tl1["cuts"]:
+        orig_cut = tl1["cuts"][0]
+        t_res = client.post(
+            f"/api/projects/{proj['id']}/timeline/edit",
+            json={"action": "toggle_cut", "cut_id": orig_cut["id"], "accepted": not orig_cut["accepted"]},
+        )
+        assert t_res.status_code == 200
+        active_tl = client.get(f"/api/projects/{proj['id']}/timeline").json()
+        assert active_tl["cuts"][0]["accepted"] is (not orig_cut["accepted"])
+
+    orig_clip = active_tl["clips"][0]
+    z_res = client.post(
+        f"/api/projects/{proj['id']}/timeline/edit",
+        json={"action": "set_zoom", "clip_id": orig_clip["id"], "zoom_scale": 1.35},
+    )
+    assert z_res.status_code == 200
+    tl3 = client.get(f"/api/projects/{proj['id']}/timeline").json()
+    assert tl3["clips"][0]["zoom_scale"] == pytest.approx(1.35)
+
+    # Re-running AI Director must not duplicate words or shorts
+    client.post(f"/api/projects/{proj['id']}/direct", json={"archetype": "talking-head"})
+    tl_rerun = client.get(f"/api/projects/{proj['id']}/timeline").json()
+    assert len(tl_rerun["words"]) == initial_words
+    assert len(client.get(f"/api/projects/{proj['id']}/shorts").json()) == initial_shorts

@@ -68,6 +68,7 @@ async def test_phase5_extras_and_codescreen_sr_bypass(tmp_path: Path) -> None:
 
 
 def test_durable_job_queue_crash_recovery_and_ws(client: TestClient, tmp_settings: Settings) -> None:
+    tmp_settings.data_dir.mkdir(parents=True, exist_ok=True)
     engine = create_db_engine(tmp_settings)
     init_db(engine)
     from sqlmodel import Session
@@ -94,3 +95,32 @@ def test_durable_job_queue_crash_recovery_and_ws(client: TestClient, tmp_setting
     with client.websocket_connect("/ws/jobs") as ws:
         msg = ws.receive_json()
         assert msg["type"] == "connected"
+
+
+@pytest.mark.asyncio
+async def test_job_queue_start_stage_and_cancellation(tmp_settings: Settings) -> None:
+    from sqlmodel import Session
+
+    from app.jobs.queue import JobCancelledError
+    from app.models.schema import Project
+
+    tmp_settings.data_dir.mkdir(parents=True, exist_ok=True)
+    engine = create_db_engine(tmp_settings)
+    init_db(engine)
+    with Session(engine) as s:
+        s.add(Project(id="proj-cancel", name="CancelTest", archetype="gym-workout"))
+        s.commit()
+
+    q = DurableJobQueue(engine, JobEventBus())
+    job = q.create_job("proj-cancel", "direct")
+
+    async def _runner() -> dict[str, object]:
+        await q.start_stage(job.id, stage_name="stt_bilingual", progress_pct=10.0, vram_used_gb=1.4)
+        q.cancel_job(job.id)
+        if q.is_cancelled(job.id):
+            raise JobCancelledError()
+        return {"ok": True}
+
+    done = await q.run_job(job.id, _runner)
+    assert done.status == "cancelled"
+    assert done.current_stage == "cancelled"

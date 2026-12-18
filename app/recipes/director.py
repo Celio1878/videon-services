@@ -119,6 +119,15 @@ def build_archetype_rough_cut(
     session.add(rev)
     session.flush()
 
+    # Clear prior project-scoped TranscriptWords, CaptionCues, and ShortCandidates on re-run
+    for old_word in session.exec(select(TranscriptWord).where(TranscriptWord.project_id == project.id)).all():
+        session.delete(old_word)
+    for old_cue in session.exec(select(CaptionCue).where(CaptionCue.project_id == project.id)).all():
+        session.delete(old_cue)
+    for old_short in session.exec(select(ShortCandidate).where(ShortCandidate.project_id == project.id)).all():
+        session.delete(old_short)
+    session.flush()
+
     # 1. Persist TranscriptWords
     for idx, w in enumerate(stt.words):
         session.add(
@@ -193,14 +202,20 @@ def build_archetype_rough_cut(
             # Pad 1.5s lead-in and 1.0s rack-out, then merge overlapping intervals within the same clip
             padded: list[tuple[int, int, ActiveSetWindow]] = []
             for win in raw_windows:
+                if win.start_ms >= a_dur:
+                    continue
                 s_in = max(0, win.start_ms - 1500)
-                s_out = min(a_dur, max(s_in + 1000, win.end_ms + 1000))
+                s_out = min(a_dur, win.end_ms + 1000)
+                if s_out - s_in < 350 and a_dur >= 350:
+                    continue
                 if padded and s_in <= padded[-1][1]:
                     prev_in, prev_out, prev_w = padded[-1]
                     best_w = win if win.peak_energy > prev_w.peak_energy else prev_w
                     padded[-1] = (prev_in, max(prev_out, s_out), best_w)
                 else:
                     padded.append((s_in, s_out, win))
+            if not padded:
+                padded = [(0, a_dur, ActiveSetWindow(0, a_dur, 10.0, 0.5, 0.45))]
 
             # Record excised walk-in / rest gaps / walk-out as accepted CutDecisions
             gap_cursor = 0
@@ -254,6 +269,8 @@ def build_archetype_rough_cut(
         for roi in vision.code_rois:
             s_in = max(0, min(roi.start_ms, duration_ms - 100))
             s_out = max(s_in + 100, min(roi.end_ms, duration_ms))
+            if s_out - s_in < 350 and duration_ms >= 350:
+                continue
             pip_corner = choose_pip_corner(roi.center_x, roi.center_y)
             session.add(
                 TimelineClip(
@@ -271,12 +288,26 @@ def build_archetype_rough_cut(
                 )
             )
             t_cursor += max(0, s_out - s_in)
+        if t_cursor == 0:
+            session.add(
+                TimelineClip(
+                    revision_id=rev.id,
+                    media_asset_id=primary_asset.id,
+                    track_name="V1",
+                    source_in_ms=0,
+                    source_out_ms=duration_ms,
+                    timeline_start_ms=0,
+                    zoom_scale=1.15,
+                    pip_corner="bottom-right",
+                    crossfade_ms=20,
+                )
+            )
     elif project.archetype == "gaming" and vision.motion_peaks_ms:
         t_cursor = 0
         for peak in vision.motion_peaks_ms:
             s_in = max(0, peak - 4000)
             s_out = min(duration_ms, peak + 6000)
-            if s_out <= s_in:
+            if s_out - s_in < 350:
                 continue
             session.add(
                 TimelineClip(
@@ -292,6 +323,22 @@ def build_archetype_rough_cut(
                 )
             )
             t_cursor += s_out - s_in
+        if t_cursor == 0:
+            for s_in, s_out in subtract_cut_intervals(duration_ms, accepted_cut_ranges):
+                session.add(
+                    TimelineClip(
+                        revision_id=rev.id,
+                        media_asset_id=primary_asset.id,
+                        track_name="V1",
+                        source_in_ms=s_in,
+                        source_out_ms=s_out,
+                        timeline_start_ms=t_cursor,
+                        zoom_scale=1.08,
+                        pip_corner="top-left",
+                        crossfade_ms=20,
+                    )
+                )
+                t_cursor += max(0, s_out - s_in)
     else:
         # talking-head / idea-pitch: excise accepted silence/filler cuts and apply emphasis punch-ins
         kept_spans = subtract_cut_intervals(duration_ms, accepted_cut_ranges)

@@ -17,14 +17,14 @@ from app.models.schema import (
 )
 
 
-def clone_revision(
+def _clone_revision_with_maps(
     session: Session,
     *,
     project: Project,
     source_rev_id: str,
     summary: str,
-) -> TimelineRevision:
-    """Create an immutable child TimelineRevision copying clips, cuts, and overlays."""
+) -> tuple[TimelineRevision, dict[str, str], dict[str, str]]:
+    """Create an immutable child TimelineRevision copying clips, cuts, and overlays + old->new ID maps."""
     src_rev = session.get(TimelineRevision, source_rev_id)
     if not src_rev:
         raise KeyError(f"Revision not found: {source_rev_id}")
@@ -39,34 +39,38 @@ def clone_revision(
     session.add(new_rev)
     session.flush()
 
+    clip_id_map: dict[str, str] = {}
     for clip in session.exec(select(TimelineClip).where(TimelineClip.revision_id == src_rev.id)).all():
-        session.add(
-            TimelineClip(
-                revision_id=new_rev.id,
-                media_asset_id=clip.media_asset_id,
-                track_name=clip.track_name,
-                source_in_ms=clip.source_in_ms,
-                source_out_ms=clip.source_out_ms,
-                timeline_start_ms=clip.timeline_start_ms,
-                zoom_scale=clip.zoom_scale,
-                zoom_center_x=clip.zoom_center_x,
-                zoom_center_y=clip.zoom_center_y,
-                pip_corner=clip.pip_corner,
-                crossfade_ms=clip.crossfade_ms,
-                enabled=clip.enabled,
-            )
+        cloned_clip = TimelineClip(
+            revision_id=new_rev.id,
+            media_asset_id=clip.media_asset_id,
+            track_name=clip.track_name,
+            source_in_ms=clip.source_in_ms,
+            source_out_ms=clip.source_out_ms,
+            timeline_start_ms=clip.timeline_start_ms,
+            zoom_scale=clip.zoom_scale,
+            zoom_center_x=clip.zoom_center_x,
+            zoom_center_y=clip.zoom_center_y,
+            pip_corner=clip.pip_corner,
+            crossfade_ms=clip.crossfade_ms,
+            enabled=clip.enabled,
         )
+        session.add(cloned_clip)
+        clip_id_map[clip.id] = cloned_clip.id
+
+    cut_id_map: dict[str, str] = {}
     for cut in session.exec(select(CutDecision).where(CutDecision.revision_id == src_rev.id)).all():
-        session.add(
-            CutDecision(
-                revision_id=new_rev.id,
-                reason=cut.reason,
-                start_ms=cut.start_ms,
-                end_ms=cut.end_ms,
-                accepted=cut.accepted,
-                confidence=cut.confidence,
-            )
+        cloned_cut = CutDecision(
+            revision_id=new_rev.id,
+            reason=cut.reason,
+            start_ms=cut.start_ms,
+            end_ms=cut.end_ms,
+            accepted=cut.accepted,
+            confidence=cut.confidence,
         )
+        session.add(cloned_cut)
+        cut_id_map[cut.id] = cloned_cut.id
+
     for ov in session.exec(select(OverlayElement).where(OverlayElement.revision_id == src_rev.id)).all():
         session.add(
             OverlayElement(
@@ -85,6 +89,23 @@ def clone_revision(
     session.add(project)
     session.commit()
     session.refresh(new_rev)
+    return new_rev, clip_id_map, cut_id_map
+
+
+def clone_revision(
+    session: Session,
+    *,
+    project: Project,
+    source_rev_id: str,
+    summary: str,
+) -> TimelineRevision:
+    """Create an immutable child TimelineRevision copying clips, cuts, and overlays."""
+    new_rev, _clip_map, _cut_map = _clone_revision_with_maps(
+        session,
+        project=project,
+        source_rev_id=source_rev_id,
+        summary=summary,
+    )
     return new_rev
 
 
@@ -93,7 +114,7 @@ def apply_timeline_edit(session: Session, project: Project, req: TimelineEditReq
     if not project.active_revision_id:
         raise ValueError("Project has no active timeline revision yet.")
 
-    new_rev = clone_revision(
+    new_rev, clip_id_map, cut_id_map = _clone_revision_with_maps(
         session,
         project=project,
         source_rev_id=project.active_revision_id,
@@ -168,14 +189,15 @@ def apply_timeline_edit(session: Session, project: Project, req: TimelineEditReq
                     session.add(clip)
 
     elif req.action == "toggle_cut" and req.cut_id:
-        cuts = list(session.exec(select(CutDecision).where(CutDecision.revision_id == new_rev.id)).all())
-        for c in cuts:
-            if c.id == req.cut_id or (req.accepted is not None and c.id.endswith(req.cut_id[-6:])):
-                c.accepted = bool(req.accepted) if req.accepted is not None else not c.accepted
-                session.add(c)
+        target_cut_id = cut_id_map.get(req.cut_id, req.cut_id)
+        target_cut = session.get(CutDecision, target_cut_id)
+        if target_cut and target_cut.revision_id == new_rev.id:
+            target_cut.accepted = bool(req.accepted) if req.accepted is not None else not target_cut.accepted
+            session.add(target_cut)
 
     elif req.action == "set_zoom" and req.clip_id:
-        target_clip = session.get(TimelineClip, req.clip_id)
+        target_clip_id = clip_id_map.get(req.clip_id, req.clip_id)
+        target_clip = session.get(TimelineClip, target_clip_id)
         if target_clip and target_clip.revision_id == new_rev.id:
             if req.zoom_scale is not None:
                 target_clip.zoom_scale = req.zoom_scale

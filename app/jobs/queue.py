@@ -15,6 +15,10 @@ from sqlmodel import Session, select
 from app.models.schema import PipelineStageCheckpoint, RenderJob
 
 
+class JobCancelledError(Exception):
+    """Raised when an active job is cancelled between pipeline stages."""
+
+
 class JobEventBus:
     """In-memory WebSocket broadcast hub for `/ws/jobs` live progress updates."""
 
@@ -46,6 +50,7 @@ class DurableJobQueue:
         self._engine = engine
         self._bus = bus
         self._cancelled: set[str] = set()
+        self._active_procs: dict[str, set[Any]] = {}
 
     def recover_interrupted_jobs(self) -> int:
         """Mark interrupted `running` jobs from a previous crash as `queued` for checkpoint resume."""
@@ -67,8 +72,24 @@ class DurableJobQueue:
             session.refresh(job)
             return job
 
+    def register_process(self, job_id: str, proc: Any) -> None:
+        self._active_procs.setdefault(job_id, set()).add(proc)
+
+    def unregister_process(self, job_id: str, proc: Any) -> None:
+        procs = self._active_procs.get(job_id)
+        if not procs:
+            return
+        procs.discard(proc)
+        if not procs:
+            self._active_procs.pop(job_id, None)
+
     def cancel_job(self, job_id: str) -> RenderJob | None:
         self._cancelled.add(job_id)
+        for proc in list(self._active_procs.get(job_id, ())):
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
         with Session(self._engine) as session:
             job = session.get(RenderJob, job_id)
             if not job:
@@ -95,6 +116,41 @@ class DurableJobQueue:
             )
             return {r.stage_name: json.loads(r.output_json) for r in rows}
 
+    async def start_stage(
+        self,
+        job_id: str,
+        *,
+        stage_name: str,
+        progress_pct: float,
+        vram_used_gb: float = 0.0,
+    ) -> None:
+        project_id = ""
+        job_type = ""
+        with Session(self._engine) as session:
+            job = session.get(RenderJob, job_id)
+            if job:
+                project_id = job.project_id
+                job_type = job.job_type
+                job.status = "running"
+                job.current_stage = stage_name
+                job.progress_pct = progress_pct
+                job.peak_vram_gb = max(job.peak_vram_gb, vram_used_gb)
+                job.updated_at = datetime.now(tz=UTC)
+                session.add(job)
+                session.commit()
+        await self._bus.publish(
+            {
+                "job_id": job_id,
+                "project_id": project_id,
+                "job_type": job_type,
+                "stage": stage_name,
+                "phase": "running",
+                "progress_pct": progress_pct,
+                "vram_used_gb": vram_used_gb,
+                "status": "running",
+            }
+        )
+
     async def record_stage(
         self,
         job_id: str,
@@ -104,9 +160,13 @@ class DurableJobQueue:
         vram_used_gb: float,
         output: dict[str, Any],
     ) -> None:
+        project_id = ""
+        job_type = ""
         with Session(self._engine) as session:
             job = session.get(RenderJob, job_id)
             if job:
+                project_id = job.project_id
+                job_type = job.job_type
                 job.status = "running"
                 job.current_stage = stage_name
                 job.progress_pct = progress_pct
@@ -126,7 +186,10 @@ class DurableJobQueue:
         await self._bus.publish(
             {
                 "job_id": job_id,
+                "project_id": project_id,
+                "job_type": job_type,
                 "stage": stage_name,
+                "phase": "completed",
                 "progress_pct": progress_pct,
                 "vram_used_gb": vram_used_gb,
                 "status": "running",
@@ -142,10 +205,27 @@ class DurableJobQueue:
             job = session.get(RenderJob, job_id)
             if not job:
                 raise KeyError(f"Job not found: {job_id}")
+            project_id = job.project_id
+            job_type = job.job_type
             job.status = "running"
+            job.current_stage = "starting"
+            job.progress_pct = 2.0
             job.updated_at = datetime.now(tz=UTC)
             session.add(job)
             session.commit()
+
+        await self._bus.publish(
+            {
+                "job_id": job_id,
+                "project_id": project_id,
+                "job_type": job_type,
+                "stage": "starting",
+                "phase": "running",
+                "progress_pct": 2.0,
+                "vram_used_gb": 0.0,
+                "status": "running",
+            }
+        )
 
         try:
             result = await runner_fn()
@@ -154,6 +234,7 @@ class DurableJobQueue:
                 assert job is not None
                 if self.is_cancelled(job_id):
                     job.status = "cancelled"
+                    job.current_stage = "cancelled"
                 else:
                     job.status = "completed"
                     job.progress_pct = 100.0
@@ -166,9 +247,33 @@ class DurableJobQueue:
                 await self._bus.publish(
                     {
                         "job_id": job_id,
+                        "project_id": job.project_id,
+                        "job_type": job.job_type,
                         "stage": job.current_stage,
+                        "phase": "completed",
                         "progress_pct": job.progress_pct,
                         "status": job.status,
+                    }
+                )
+                return job
+        except JobCancelledError:
+            with Session(self._engine) as session:
+                job = session.get(RenderJob, job_id)
+                assert job is not None
+                job.status = "cancelled"
+                job.current_stage = "cancelled"
+                job.updated_at = datetime.now(tz=UTC)
+                session.add(job)
+                session.commit()
+                session.refresh(job)
+                await self._bus.publish(
+                    {
+                        "job_id": job_id,
+                        "project_id": job.project_id,
+                        "job_type": job.job_type,
+                        "stage": "cancelled",
+                        "progress_pct": job.progress_pct,
+                        "status": "cancelled",
                     }
                 )
                 return job
@@ -185,5 +290,13 @@ class DurableJobQueue:
                 session.add(job)
                 session.commit()
                 session.refresh(job)
-                await self._bus.publish({"job_id": job_id, "status": "failed", "error": str(exc)})
+                await self._bus.publish(
+                    {
+                        "job_id": job_id,
+                        "project_id": job.project_id,
+                        "job_type": job.job_type,
+                        "status": "failed",
+                        "error": str(exc),
+                    }
+                )
                 return job

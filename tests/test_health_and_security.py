@@ -17,6 +17,7 @@ def test_health_and_ready_endpoints(client: TestClient) -> None:
     h = client.get("/health")
     assert h.status_code == 200
     assert h.json()["service"] == "videon-services"
+    assert h.json()["version"] == "0.2.0"
 
     r = client.get("/health/ready")
     assert r.status_code == 200
@@ -25,6 +26,9 @@ def test_health_and_ready_endpoints(client: TestClient) -> None:
     assert body["sqlite"]["ok"] is True
     assert body["ffmpeg"]["h264_nvenc"] is True
     assert body["ollama"]["available"] is True
+    assert "gym-workout" in body["supported_archetypes"]
+    assert "gym_grit" in body["supported_luts"]
+    assert body["default_resolution"] == "1080p60"
 
 
 def test_cors_pna_preflight_and_strict_origin_rejection(client: TestClient) -> None:
