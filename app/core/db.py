@@ -26,7 +26,11 @@ def ensure_secure_dirs(settings: Settings) -> None:
         except OSError:
             pass
     for root in settings.media_roots:
-        root.mkdir(parents=True, exist_ok=True)
+        if not root.exists():
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
 
 
 def create_db_engine(settings: Settings) -> Engine:

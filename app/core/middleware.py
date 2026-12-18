@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from uuid import uuid4
 
 import structlog
@@ -12,19 +13,38 @@ from starlette.responses import JSONResponse, Response
 from app.core.security import verify_device_token
 
 
+def is_allowed_origin(
+    origin: str,
+    allowed_origins: set[str],
+    origin_regex: re.Pattern[str] | None,
+) -> bool:
+    """Return True if `origin` matches the explicit allowlist or loopback origin regex."""
+    if origin in allowed_origins:
+        return True
+    if origin_regex is not None and origin_regex.match(origin) is not None:
+        return True
+    return False
+
+
 class PrivateNetworkAccessMiddleware(BaseHTTPMiddleware):
     """Send `Access-Control-Allow-Private-Network: true` strictly to allowlisted origins."""
 
-    def __init__(self, app: object, allowed_origins: list[str]) -> None:
+    def __init__(
+        self,
+        app: object,
+        allowed_origins: list[str],
+        allowed_origin_regex: str | None = None,
+    ) -> None:
         super().__init__(app)  # type: ignore[arg-type]
         self._allowed_origins = set(allowed_origins)
+        self._origin_regex = re.compile(allowed_origin_regex) if allowed_origin_regex else None
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         response = await call_next(request)
         origin = request.headers.get("origin")
         if (
             origin
-            and origin in self._allowed_origins
+            and is_allowed_origin(origin, self._allowed_origins, self._origin_regex)
             and request.headers.get("access-control-request-private-network") == "true"
         ):
             response.headers["Access-Control-Allow-Private-Network"] = "true"
@@ -36,13 +56,23 @@ class PrivateNetworkAccessMiddleware(BaseHTTPMiddleware):
 class StrictOriginMiddleware(BaseHTTPMiddleware):
     """Block untrusted browser `Origin` requests to `/api/*` (defense against localhost CSRF & DNS rebinding)."""
 
-    def __init__(self, app: object, allowed_origins: list[str]) -> None:
+    def __init__(
+        self,
+        app: object,
+        allowed_origins: list[str],
+        allowed_origin_regex: str | None = None,
+    ) -> None:
         super().__init__(app)  # type: ignore[arg-type]
         self._allowed_origins = set(allowed_origins)
+        self._origin_regex = re.compile(allowed_origin_regex) if allowed_origin_regex else None
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         origin = request.headers.get("origin")
-        if origin and request.url.path.startswith("/api/") and origin not in self._allowed_origins:
+        if (
+            origin
+            and request.url.path.startswith("/api/")
+            and not is_allowed_origin(origin, self._allowed_origins, self._origin_regex)
+        ):
             return JSONResponse(
                 status_code=403,
                 content={"detail": "Origin not allowed for local VideOn API.", "error_code": "forbidden_origin"},

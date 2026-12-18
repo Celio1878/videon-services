@@ -9,6 +9,7 @@ services:
     environment:
       VIDEON_HOST: 0.0.0.0
       VIDEON_PORT: "8030"
+      VIDEON_MEDIA_ROOTS: /app/recordings,/app/data/recordings
       VIDEON_OLLAMA_BASE_URL: http://host.docker.internal:11434
     extra_hosts:
       - "host.docker.internal:host-gateway"

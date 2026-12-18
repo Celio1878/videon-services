@@ -83,9 +83,11 @@ def create_app(
     engine = create_db_engine(cfg)
     init_db(engine)
 
-    active_runner: MediaRunner = media_runner or SubprocessFFmpegRunner()
-    active_stt: STTProvider = stt_provider or FasterWhisperSTTProvider()
-    active_vision: VisionAnalyzer = vision_analyzer or OpenCVVisionAnalyzer()
+    active_runner: MediaRunner = media_runner or SubprocessFFmpegRunner(
+        ffmpeg_bin=cfg.ffmpeg_bin, ffprobe_bin=cfg.ffprobe_bin
+    )
+    active_stt: STTProvider = stt_provider or FasterWhisperSTTProvider(media_runner=active_runner)
+    active_vision: VisionAnalyzer = vision_analyzer or OpenCVVisionAnalyzer(media_runner=active_runner)
     active_llm: LLMProvider = llm_provider or OllamaDirectorProvider(cfg, client=http_client)
 
     vram_manager = RTX3070VRAMStageManager(max_vram_gb=cfg.max_vram_gb)
@@ -134,10 +136,16 @@ def create_app(
         return JSONResponse(status_code=503, content={"detail": str(exc), "error_code": "provider_unavailable"})
 
     # Middleware order (outermost added last):
-    # RequestID -> StrictOrigin -> PrivateNetworkAccess -> LanDeviceAuth -> CORS -> routes
+    # RequestID -> StrictOrigin -> PrivateNetworkAccess -> CORS -> LanDeviceAuth -> routes
+    application.add_middleware(
+        LanDeviceAuthMiddleware,
+        lan_mode=cfg.lan_mode,
+        get_secret=lambda: cfg.lan_hmac_secret,
+    )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
+        allow_origin_regex=cfg.cors_origin_regex or None,
         allow_credentials=False,
         allow_private_network=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -145,12 +153,15 @@ def create_app(
         expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "X-Request-ID"],
     )
     application.add_middleware(
-        LanDeviceAuthMiddleware,
-        lan_mode=cfg.lan_mode,
-        get_secret=lambda: cfg.lan_hmac_secret,
+        PrivateNetworkAccessMiddleware,
+        allowed_origins=cfg.cors_origins,
+        allowed_origin_regex=cfg.cors_origin_regex or None,
     )
-    application.add_middleware(PrivateNetworkAccessMiddleware, allowed_origins=cfg.cors_origins)
-    application.add_middleware(StrictOriginMiddleware, allowed_origins=cfg.cors_origins)
+    application.add_middleware(
+        StrictOriginMiddleware,
+        allowed_origins=cfg.cors_origins,
+        allowed_origin_regex=cfg.cors_origin_regex or None,
+    )
     application.add_middleware(RequestIDMiddleware)
 
     @application.get("/health", response_model=HealthResponse, tags=["system"])

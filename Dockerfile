@@ -20,4 +20,4 @@ COPY alembic.ini ./
 COPY scripts ./scripts
 
 EXPOSE 8030
-CMD ["uv", "run", "videon", "serve", "--host", "0.0.0.0", "--port", "8030"]
+CMD ["sh", "-c", "uv run alembic upgrade head && uv run videon serve --host 0.0.0.0 --port 8030"]

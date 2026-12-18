@@ -40,10 +40,34 @@ def test_cors_pna_preflight_and_strict_origin_rejection(client: TestClient) -> N
     assert pre.status_code == 200
     assert pre.headers.get("access-control-allow-private-network") == "true"
 
-    # Untrusted origin is blocked with 403
+    # Untrusted origin is blocked with 403 and receives no CORS/PNA headers
     bad = client.get("/api/projects", headers={"Origin": "https://evil.example.com"})
     assert bad.status_code == 403
     assert bad.json()["error_code"] == "forbidden_origin"
+    assert bad.headers.get("access-control-allow-origin") is None
+
+    # Localhost dev ports (3000, 4173) and www.aldeon.app receive CORS + PNA headers
+    for allowed_origin in (
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:4173",
+        "https://www.aldeon.app",
+    ):
+        health_res = client.get("/health/ready", headers={"Origin": allowed_origin})
+        assert health_res.status_code == 200
+        assert health_res.headers.get("access-control-allow-origin") == allowed_origin
+
+        pna_res = client.options(
+            "/api/projects",
+            headers={
+                "Origin": allowed_origin,
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        assert pna_res.status_code == 200
+        assert pna_res.headers.get("access-control-allow-origin") == allowed_origin
+        assert pna_res.headers.get("access-control-allow-private-network") == "true"
 
 
 def test_lan_mode_requires_qr_paired_hmac_device_token(tmp_settings: Settings) -> None:
@@ -56,9 +80,10 @@ def test_lan_mode_requires_qr_paired_hmac_device_token(tmp_settings: Settings) -
         llm_provider=FakeLLMProvider(),
     )
     with TestClient(app) as tc:
-        # Unauthenticated LAN call fails
-        unauth = tc.get("/api/projects")
+        # Unauthenticated LAN call fails, yet still carries CORS headers for allowed localhost:3000 origin
+        unauth = tc.get("/api/projects", headers={"Origin": "http://localhost:3000"})
         assert unauth.status_code == 401
+        assert unauth.headers.get("access-control-allow-origin") == "http://localhost:3000"
 
         # Pair via QR flow
         start = tc.post("/api/pairing/start")

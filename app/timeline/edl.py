@@ -113,17 +113,59 @@ def apply_timeline_edit(session: Session, project: Project, req: TimelineEditReq
         for w in words:
             w.deleted = mark_deleted
             session.add(w)
-        # Recompute enabled clips from remaining non-deleted intervals
+        # Recompute enabled/split clips from remaining non-deleted intervals
         if words:
             deleted_ranges = [(w.start_ms, w.end_ms) for w in words if mark_deleted]
-            for clip in session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all():
-                overlaps = any(s <= clip.source_in_ms and e >= clip.source_out_ms for s, e in deleted_ranges)
-                if overlaps:
-                    clip.enabled = False
-                elif not mark_deleted:
+            existing_clips = list(
+                session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all()
+            )
+            if mark_deleted:
+                t_cursor = 0
+                for clip in existing_clips:
+                    if not clip.enabled:
+                        continue
+                    segments: list[tuple[int, int]] = [(clip.source_in_ms, clip.source_out_ms)]
+                    for del_s, del_e in deleted_ranges:
+                        next_segs: list[tuple[int, int]] = []
+                        for s_in, s_out in segments:
+                            if del_e <= s_in or del_s >= s_out:
+                                next_segs.append((s_in, s_out))
+                            else:
+                                if del_s - s_in >= 200:
+                                    next_segs.append((s_in, del_s))
+                                if s_out - del_e >= 200:
+                                    next_segs.append((del_e, s_out))
+                        segments = next_segs
+                    if len(segments) == 1 and segments[0] == (clip.source_in_ms, clip.source_out_ms):
+                        clip.timeline_start_ms = t_cursor
+                        clip.crossfade_ms = max(15, min(30, clip.crossfade_ms))
+                        session.add(clip)
+                        t_cursor += max(0, clip.source_out_ms - clip.source_in_ms)
+                    else:
+                        session.delete(clip)
+                        for s_in, s_out in segments:
+                            session.add(
+                                TimelineClip(
+                                    revision_id=new_rev.id,
+                                    media_asset_id=clip.media_asset_id,
+                                    track_name=clip.track_name,
+                                    source_in_ms=s_in,
+                                    source_out_ms=s_out,
+                                    timeline_start_ms=t_cursor,
+                                    zoom_scale=clip.zoom_scale,
+                                    zoom_center_x=clip.zoom_center_x,
+                                    zoom_center_y=clip.zoom_center_y,
+                                    pip_corner=clip.pip_corner,
+                                    crossfade_ms=max(15, min(30, clip.crossfade_ms)),
+                                    enabled=True,
+                                )
+                            )
+                            t_cursor += max(0, s_out - s_in)
+            else:
+                for clip in existing_clips:
                     clip.enabled = True
-                clip.crossfade_ms = max(15, min(30, clip.crossfade_ms))
-                session.add(clip)
+                    clip.crossfade_ms = max(15, min(30, clip.crossfade_ms))
+                    session.add(clip)
 
     elif req.action == "toggle_cut" and req.cut_id:
         cuts = list(session.exec(select(CutDecision).where(CutDecision.revision_id == new_rev.id)).all())

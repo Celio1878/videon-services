@@ -3109,6 +3109,10 @@ ai = [
     { name = "silero-vad" },
     { name = "torch" },
 ]
+core-ai = [
+    { name = "faster-whisper" },
+    { name = "opencv-python-headless" },
+]
 dev = [
     { name = "hypothesis" },
     { name = "mypy" },
@@ -3127,6 +3131,7 @@ requires-dist = [
     { name = "diffusers", marker = "extra == 'ai'", specifier = ">=0.32.0" },
     { name = "fastapi", specifier = ">=0.115.0,<0.135.0" },
     { name = "faster-whisper", marker = "extra == 'ai'", specifier = ">=1.1.0" },
+    { name = "faster-whisper", marker = "extra == 'core-ai'", specifier = ">=1.1.0" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "huggingface-hub", marker = "extra == 'ai'", specifier = ">=0.27.0" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.120.0" },
@@ -3136,6 +3141,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26.0" },
     { name = "nvidia-ml-py", specifier = ">=12.560.30" },
     { name = "opencv-python-headless", marker = "extra == 'ai'", specifier = ">=4.10.0" },
+    { name = "opencv-python-headless", marker = "extra == 'core-ai'", specifier = ">=4.10.0" },
     { name = "opentimelineio", marker = "extra == 'ai'", specifier = ">=0.17.0" },
     { name = "pillow", specifier = ">=11.0.0" },
     { name = "pydantic", specifier = ">=2.9.0" },
@@ -3160,7 +3166,7 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
     { name = "websockets", specifier = ">=13.0" },
 ]
-provides-extras = ["ai", "dev"]
+provides-extras = ["core-ai", "ai", "dev"]
 
 [[package]]
 name = "wasabi"

@@ -12,7 +12,29 @@ from pathlib import Path
 import segno
 
 _FORBIDDEN_SHELL_CHARS = re.compile(r"[;&|`$><\r\n\x00]")
-_SAFE_FILTER_TEXT = re.compile(r"^[A-Za-z0-9_.,:=+\-/\s'\"()\[\]%#]+$")
+_SAFE_FILTER_TEXT = re.compile(r"^[A-Za-z0-9_.,:=+\-*/\s'\"()\[\]%#\\]+$")
+
+
+def escape_ffmpeg_filter_path(path: Path) -> str:
+    """Escape a filesystem path for FFmpeg `ass=` or `lut3d=` filter arguments."""
+    raw = path.as_posix()
+    return raw.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+
+
+def sanitize_ffmpeg_command(args: list[str]) -> list[str]:
+    """Validate an entire FFmpeg CLI argument list, using complex-filtergraph validation after `-filter_complex`."""
+    out: list[str] = []
+    expect_complex = False
+    for arg in args:
+        if expect_complex:
+            out.append(validate_complex_filtergraph(arg))
+            expect_complex = False
+        elif arg == "-filter_complex":
+            out.append(sanitize_ffmpeg_arg(arg))
+            expect_complex = True
+        else:
+            out.append(sanitize_ffmpeg_arg(arg))
+    return out
 
 
 def resolve_allowlisted_media_path(raw_path: str | Path, allowlisted_roots: list[Path]) -> Path:

@@ -23,6 +23,40 @@ def _partial_sha256(path: Path, max_bytes: int = 1024 * 1024) -> str:
     return h.hexdigest()
 
 
+def _parse_fps(raw: str) -> float | None:
+    if not raw or raw in ("0/0", "0"):
+        return None
+    try:
+        if "/" in raw:
+            num, den = raw.split("/", 1)
+            val = float(num) / max(float(den), 1.0)
+        else:
+            val = float(raw)
+        if 1.0 <= val <= 240.0:
+            return round(val, 3)
+    except ValueError:
+        return None
+    return None
+
+
+def _extract_rotation_deg(video_stream: dict[str, Any]) -> int:
+    tags = video_stream.get("tags")
+    if isinstance(tags, dict) and "rotate" in tags:
+        try:
+            return abs(int(float(str(tags["rotate"])))) % 360
+        except ValueError:
+            pass
+    side_data = video_stream.get("side_data_list")
+    if isinstance(side_data, list):
+        for item in side_data:
+            if isinstance(item, dict) and "rotation" in item:
+                try:
+                    return abs(int(float(str(item["rotation"])))) % 360
+                except ValueError:
+                    pass
+    return 0
+
+
 async def scan_media_assets(
     session: Session,
     *,
@@ -45,23 +79,40 @@ async def scan_media_assets(
 
         video_stream: dict[str, Any] = next((s for s in streams if s.get("codec_type") == "video"), {})
         audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+        is_audio_only = (not video_stream) and len(audio_streams) > 0
 
-        fps_raw = str(video_stream.get("r_frame_rate", "60/1"))
-        if "/" in fps_raw:
-            num, den = fps_raw.split("/", 1)
-            fps = round(float(num) / max(float(den), 1.0), 3)
+        if is_audio_only:
+            fps = 0.0
+            disp_w, disp_h = 0, 0
         else:
-            fps = float(fps_raw)
+            fps = (
+                _parse_fps(str(video_stream.get("avg_frame_rate", "")))
+                or _parse_fps(str(video_stream.get("r_frame_rate", "")))
+                or 60.0
+            )
+            raw_w = int(video_stream.get("width", 1920))
+            raw_h = int(video_stream.get("height", 1080))
+            if _extract_rotation_deg(video_stream) in (90, 270):
+                disp_w, disp_h = raw_h, raw_w
+            else:
+                disp_w, disp_h = raw_w, raw_h
 
-        duration_ms = int(float(fmt.get("duration", 0.0)) * 1000)
+        dur_raw = (
+            fmt.get("duration")
+            or video_stream.get("duration")
+            or (audio_streams[0].get("duration") if audio_streams else 0.0)
+            or 0.0
+        )
+        duration_ms = int(float(dur_raw) * 1000)
+        default_role = "bgm" if is_audio_only else "main"
         asset = MediaAsset(
             project_id=project_id,
-            role=roles.get(raw_path, roles.get(str(resolved), "main")),
+            role=roles.get(raw_path, roles.get(str(resolved), default_role)),
             source_path=str(resolved),
             sha256_head=_partial_sha256(resolved),
             container_format=resolved.suffix.lstrip(".").lower() or "mp4",
-            width=int(video_stream.get("width", 1920)),
-            height=int(video_stream.get("height", 1080)),
+            width=disp_w,
+            height=disp_h,
             fps=fps,
             duration_ms=duration_ms,
         )

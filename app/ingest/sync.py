@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 import numpy.typing as npt
 
+from app.ingest.runner import MediaRunner
+
 
 def compute_audio_lag_ms(
     reference: npt.NDArray[np.float32],
@@ -54,3 +56,35 @@ def read_mono_wav_float32(wav_path: Path) -> tuple[npt.NDArray[np.float32], int]
     if channels > 1:
         arr = arr.reshape(-1, channels).mean(axis=1)
     return arr, sr
+
+
+async def extract_mono_wav_for_sync(
+    source_path: Path,
+    out_wav: Path,
+    runner: MediaRunner,
+    *,
+    max_seconds: int = 120,
+    sample_rate: int = 16000,
+) -> Path | None:
+    """Extract a temporary 16 kHz mono PCM16 WAV stream from any video/audio container for FFT sync."""
+    args = [
+        "-t",
+        str(max_seconds),
+        "-i",
+        str(source_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+        "-c:a",
+        "pcm_s16le",
+        str(out_wav),
+    ]
+    try:
+        await runner.run_ffmpeg(args, timeout_sec=120.0)
+    except RuntimeError:
+        return None
+    if not out_wav.exists() or out_wav.stat().st_size <= 44:
+        return None
+    return out_wav
