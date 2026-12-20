@@ -35,7 +35,7 @@ REQUIRED_SERVICE_FILES = [
     ".github/workflows/ci.yml",
     ".github/workflows/gitleaks.yml",
     ".github/workflows/terraform.yml",
-    ".github/workflows/dependabot.yml",
+    ".github/dependabot.yml",
     "app/main.py",
     "app/cli/main.py",
     "app/core/config.py",
