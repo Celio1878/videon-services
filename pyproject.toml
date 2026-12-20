@@ -19,7 +19,7 @@ dependencies = [
     "tenacity>=9.0.0",
     "typer>=0.15.0",
     "segno>=1.6.1",
-    "numpy>=1.26.0",
+    "numpy>=1.26.0,<2.0",
     "pillow>=11.0.0",
     "nvidia-ml-py>=12.560.30",
     "pyyaml>=6.0.2",
@@ -30,14 +30,14 @@ dependencies = [
 [project.optional-dependencies]
 core-ai = [
     "faster-whisper>=1.1.0",
-    "opencv-python-headless>=4.10.0",
+    "opencv-python-headless>=4.10.0,<4.12.0",
 ]
 ai = [
     "torch>=2.6.0",
     "faster-whisper>=1.1.0",
     "silero-vad>=5.1.2",
     "deepfilternet>=0.5.6",
-    "opencv-python-headless>=4.10.0",
+    "opencv-python-headless>=4.10.0,<4.12.0",
     "mediapipe>=0.10.18",
     "rapidocr-onnxruntime>=1.4.0",
     "scenedetect>=0.6.4",
@@ -47,7 +47,7 @@ ai = [
     "opentimelineio>=0.17.0",
 ]
 dev = [
-    "pytest>=8.3.0",
+    "pytest>=8.3.0,<9.2.0",
     "pytest-asyncio>=0.24.0",
     "pytest-cov>=5.0.0",
     "ruff>=0.7.0",
