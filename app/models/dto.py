@@ -58,6 +58,12 @@ class MediaAssetResponse(BaseModel):
     source_path: str
     sha256_head: str
     container_format: str
+    video_codec: str = "h264"
+    pix_fmt: str = "yuv420p"
+    color_transfer: str = "bt709"
+    rotation_deg: int = 0
+    is_hdr: bool = False
+    is_vfr: bool = False
     width: int
     height: int
     fps: float
@@ -122,11 +128,26 @@ class SyncResultItem(BaseModel):
 class DirectRequest(BaseModel):
     archetype: ArchetypeLiteral | None = None
     language_hint: Literal["auto", "pt-BR", "en"] = "auto"
+    whisper_model: Literal["auto", "small", "medium", "large-v3-turbo"] = "auto"
     tech_glossary: list[str] = Field(default_factory=lambda: ["FastAPI", "SQLite", "NVENC", "DaVinci Resolve"])
 
 
 class TimelineEditRequest(BaseModel):
-    action: Literal["delete_words", "restore_words", "toggle_cut", "set_zoom"]
+    action: Literal[
+        "delete_words",
+        "restore_words",
+        "toggle_cut",
+        "set_zoom",
+        "split_clip",
+        "trim_clip",
+        "reorder_clip",
+        "toggle_clip",
+        "delete_clip",
+        "set_speed",
+        "set_transition",
+        "add_overlay",
+        "delete_overlay",
+    ]
     word_ids: list[str] = Field(default_factory=list)
     cut_id: str | None = None
     accepted: bool | None = None
@@ -134,12 +155,29 @@ class TimelineEditRequest(BaseModel):
     zoom_scale: float | None = Field(default=None, ge=1.0, le=3.0)
     zoom_center_x: float | None = Field(default=None, ge=0.0, le=1.0)
     zoom_center_y: float | None = Field(default=None, ge=0.0, le=1.0)
+    split_at_ms: int | None = Field(default=None, ge=0)
+    source_in_ms: int | None = Field(default=None, ge=0)
+    source_out_ms: int | None = Field(default=None, ge=0)
+    direction: Literal["left", "right"] | None = None
+    enabled: bool | None = None
+    speed: float | None = Field(default=None, ge=0.5, le=2.0)
+    transition_type: Literal["cut", "crossfade", "fadeblack"] | None = None
+    crossfade_ms: int | None = Field(default=None, ge=0, le=1000)
+    overlay_id: str | None = None
+    overlay_kind: Literal["lower-third", "chapter"] | None = None
+    overlay_title: str | None = Field(default=None, max_length=100)
+    overlay_body: str | None = Field(default=None, max_length=240)
+    overlay_start_ms: int | None = Field(default=None, ge=0)
+    overlay_end_ms: int | None = Field(default=None, ge=0)
 
 
 class PostProdUpdateRequest(BaseModel):
     denoise_enabled: bool = True
     lufs_target: float = Field(default=-14.0, ge=-24.0, le=-9.0)
     game_ducking_db: float = Field(default=-10.0, ge=-24.0, le=0.0)
+    bgm_volume_db: float = Field(default=-4.0, ge=-24.0, le=0.0)
+    intro_outro_fade_sec: float = Field(default=0.0, ge=0.0, le=2.0)
+    stabilize_video: Literal["off", "mild", "strong"] = "off"
     lut_name: Literal["neutral_clean", "warm_talking_head", "gaming_punch", "crisp_screen", "gym_grit"] = "neutral_clean"
     exposure: float = Field(default=0.0, ge=-1.0, le=1.0)
     contrast: float = Field(default=1.0, ge=0.5, le=2.0)
@@ -151,14 +189,26 @@ class PostProdUpdateRequest(BaseModel):
     adr_dub_language: Literal["off", "pt-BR", "en"] = "off"
 
 
+class ShortCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=140)
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(gt=0)
+    layout_mode: Literal["single-face", "split-screen"] = "single-face"
+    media_asset_id: str | None = None
+
+
 class ShortUpdateRequest(BaseModel):
     approved: bool | None = None
     layout_mode: Literal["single-face", "split-screen"] | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=140)
+    start_ms: int | None = Field(default=None, ge=0)
+    end_ms: int | None = Field(default=None, ge=0)
 
 
 class ExportRequest(BaseModel):
     output_dir: str | None = None
     preset: Literal["1080p60", "1440p60"] = "1080p60"
+    video_codec: Literal["h264", "hevc"] = "h264"
     include_shorts: bool = True
     export_otio: bool = True
     export_fcpxml: bool = True
@@ -208,13 +258,107 @@ class ThumbnailBackendsResponse(BaseModel):
     backends: list[ThumbnailBackendInfo]
 
 
+ThumbnailPlatformLiteral = Literal[
+    "youtube",
+    "shorts_reels",
+    "linkedin_feed",
+    "social_square",
+    "instagram_portrait",
+    "twitch_vod",
+    "x_twitter",
+]
+
+ThumbnailStyleLiteral = Literal[
+    "auto",
+    "youtube_bold_impact",
+    "linkedin_editorial",
+    "twitch_neon_hud",
+    "x_minimal_punch",
+    "split_screen_collage",
+    "magazine_cover",
+    "dark_duotone_tech",
+    "clean_photo_first",
+]
+
+ThumbnailFormatLiteral = Literal["png", "jpg", "webp"]
+
+
+class ThumbnailPlatformInfo(BaseModel):
+    id: str
+    label: str
+    aspect: str
+    width: int
+    height: int
+    default_style: str
+    safe_zone_note: str
+
+
+class ThumbnailStyleInfo(BaseModel):
+    id: str
+    label: str
+    description: str
+    font_family: str
+
+
+class ThumbnailThemeInfo(BaseModel):
+    id: str
+    label: str
+
+
+class ThumbnailPresetsResponse(BaseModel):
+    platforms: list[ThumbnailPlatformInfo]
+    styles: list[ThumbnailStyleInfo]
+    themes: list[ThumbnailThemeInfo]
+    formats: list[str]
+    backends: list[ThumbnailBackendInfo]
+
+
+class ThumbnailCandidateItem(BaseModel):
+    id: str
+    filename: str
+    frame_pct: float
+    timestamp_sec: float
+    sharpness_score: float
+    exposure_score: float
+    combined_score: float
+    label: str
+    preview_url: str
+
+
+class ThumbnailCandidatesResponse(BaseModel):
+    project_id: str
+    candidates: list[ThumbnailCandidateItem]
+
+
+class ThumbnailVariantItem(BaseModel):
+    platform: str
+    style_used: str
+    format: str
+    relpath: str
+    url: str
+    width: int
+    height: int
+    size_bytes: int
+    headline: str
+    subheadline: str
+    badge: str
+
+
 class ThumbnailRegenerateRequest(BaseModel):
+    platform: ThumbnailPlatformLiteral = "youtube"
+    platforms: list[ThumbnailPlatformLiteral] | None = None
+    style: ThumbnailStyleLiteral = "auto"
+    format: ThumbnailFormatLiteral = "png"
     backend: Literal["auto", "video_frame", "sana_sprint", "flux_schnell_nf4"] = "auto"
     prompt: str = Field(default="", max_length=400)
     headline: str = Field(default="", max_length=90)
+    subheadline: str = Field(default="", max_length=120)
     badge: str = Field(default="", max_length=36)
+    brand_handle: str = Field(default="", max_length=40)
     theme: Literal["cinema_amber", "neon_gaming", "code_terminal", "warm_studio", "gym_grit"] | None = None
     frame_pct: float = Field(default=0.25, ge=0.0, le=0.95)
+    secondary_frame_pct: float | None = Field(default=None, ge=0.0, le=0.95)
+    enhance_frame: bool = True
     overlay_text: bool = True
     use_ai_prompt: bool = True
     output_dir: str | None = None
@@ -225,11 +369,38 @@ class ThumbnailRegenerateResponse(BaseModel):
     relpath: str
     url: str
     delivery_dir: str
+    platform: str = "youtube"
+    style_used: str = "youtube_bold_impact"
+    format: str = "png"
+    size_bytes: int = 0
     backend_requested: str
     backend_used: str
     fallback_reason: str | None = None
     headline: str
+    subheadline: str = ""
     badge: str
     prompt_used: str
     width: int
     height: int
+    items: list[ThumbnailVariantItem] = Field(default_factory=list)
+
+
+class ProjectDeleteResponse(BaseModel):
+    project_id: str
+    deleted_assets: int
+    deleted_revisions: int
+    deleted_jobs: int
+    deleted_scratch_files: int
+    deleted_exports_dir: bool
+
+
+class AssetDeleteResponse(BaseModel):
+    project_id: str
+    asset_id: str
+    deleted_scratch_files: int
+
+
+class ThumbnailDeleteResponse(BaseModel):
+    project_id: str
+    filename: str
+    removed: bool

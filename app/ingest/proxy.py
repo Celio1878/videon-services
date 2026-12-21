@@ -91,7 +91,11 @@ async def extract_waveform_peaks(
                 [
                     "-i",
                     source_path,
+                    "-map",
+                    "0:a:0?",
                     "-vn",
+                    "-dn",
+                    "-sn",
                     "-ac",
                     "1",
                     "-ar",
@@ -136,19 +140,48 @@ async def generate_scrub_proxy_and_waveform(
 
     if not is_audio_only:
         scale_expr = "scale=-2:720" if asset.width >= asset.height else "scale=720:-2"
+        vf_parts: list[str] = []
+        if getattr(asset, "is_hdr", False) and caps.has_hdr_tonemap:
+            vf_parts.append(
+                "zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable:desat=0,"
+                "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+            )
+        vf_parts.append(scale_expr)
+        vf_expr = ",".join(vf_parts)
 
         args = [
             "-i",
             asset.source_path,
-            "-vf",
-            scale_expr,
-            "-c:v",
-            vcodec,
-            "-g",
-            "15",
-            "-pix_fmt",
-            "yuv420p",
+            "-map",
+            "0:v:0",
         ]
+        if has_audio:
+            args.extend(["-map", "0:a:0?"])
+        args.extend(
+            [
+                "-dn",
+                "-sn",
+                "-vf",
+                vf_expr,
+                "-fps_mode",
+                "cfr",
+                "-metadata:s:v:0",
+                "rotate=0",
+                "-c:v",
+                vcodec,
+                *(["-preset", "veryfast", "-crf", "24"] if vcodec == "libx264" else ["-preset", "p2"]),
+                "-g",
+                "15",
+                "-pix_fmt",
+                "yuv420p",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+            ]
+        )
         if has_audio:
             args.extend(["-c:a", "aac", "-b:a", "128k"])
         else:

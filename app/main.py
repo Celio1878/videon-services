@@ -87,8 +87,15 @@ def create_app(
     active_runner: MediaRunner = media_runner or SubprocessFFmpegRunner(
         ffmpeg_bin=cfg.ffmpeg_bin, ffprobe_bin=cfg.ffprobe_bin
     )
-    active_stt: STTProvider = stt_provider or FasterWhisperSTTProvider(media_runner=active_runner)
-    active_vision: VisionAnalyzer = vision_analyzer or OpenCVVisionAnalyzer(media_runner=active_runner)
+    active_stt: STTProvider = stt_provider or FasterWhisperSTTProvider(
+        model_size=cfg.whisper_model,
+        fallback_model_size=cfg.whisper_fallback_model,
+        media_runner=active_runner,
+    )
+    active_vision: VisionAnalyzer = vision_analyzer or OpenCVVisionAnalyzer(
+        media_runner=active_runner,
+        models_dir=cfg.models_dir,
+    )
     active_llm: LLMProvider = llm_provider or OllamaDirectorProvider(cfg, client=http_client)
 
     vram_manager = RTX3070VRAMStageManager(max_vram_gb=cfg.max_vram_gb)
@@ -189,17 +196,27 @@ def create_app(
                 "h264_nvenc": caps.h264_nvenc,
                 "hevc_nvenc": caps.hevc_nvenc,
                 "dnxhr": caps.dnxhr,
+                "has_hdr_tonemap": caps.has_hdr_tonemap,
+                "has_vidstab": caps.has_vidstab,
+                "nvenc_detail": caps.nvenc_detail,
             },
             ollama=ollama_status,
             gpu=_probe_gpu(),
             capabilities={
                 "faster_whisper": _has_module("faster_whisper"),
                 "deepfilternet": _has_module("df"),
+                "ffmpeg_denoise": caps.ffmpeg_available,
+                "vidstab": caps.has_vidstab,
                 "opencv": _has_module("cv2"),
+                "yunet": (cfg.models_dir / "face_detection_yunet_2023mar.onnx").is_file(),
+                "ollama_vision": cfg.ollama_vision_enabled and ollama_status["available"],
                 "mediapipe": _has_module("mediapipe"),
                 "rapidocr": _has_module("rapidocr_onnxruntime"),
                 "kokoro": _has_module("kokoro"),
                 "diffusers": _has_module("diffusers"),
+                "real_esrgan": _has_module("torch") and _has_module("basicsr"),
+                "rife": _has_module("torch") and _has_module("rife"),
+                "webcam_matting": _has_module("mediapipe"),
             },
             scratch={"dir": str(cfg.scratch_dir), "max_gb": cfg.scratch_max_gb, "disk_free_gb": disk_free_gb},
             lan_mode=cfg.lan_mode,

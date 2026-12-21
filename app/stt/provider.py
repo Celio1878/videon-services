@@ -40,6 +40,7 @@ class STTProvider(Protocol):
         *,
         language_hint: str = "auto",
         tech_glossary: list[str] | None = None,
+        model_override: str | None = None,
     ) -> STTResult: ...
 
     async def unload(self) -> None: ...
@@ -97,16 +98,19 @@ async def ffmpeg_silencedetect_fallback(
 
 
 class FasterWhisperSTTProvider:
-    """Local faster-whisper INT8 + Silero VAD provider (with FFmpeg silencedetect fallback)."""
+    """Local faster-whisper large-v3-turbo / small INT8 + Silero VAD provider (with FFmpeg silencedetect fallback)."""
 
     def __init__(
         self,
-        model_size: str = "small",
+        model_size: str = "large-v3-turbo",
+        fallback_model_size: str = "small",
         compute_type: str = "int8_float16",
         media_runner: MediaRunner | None = None,
     ) -> None:
         self._model_size = model_size
+        self._fallback_model_size = fallback_model_size
         self._compute_type = compute_type
+        self._loaded_model_size: str | None = None
         self._model: Any | None = None
         self._runner = media_runner
 
@@ -116,14 +120,27 @@ class FasterWhisperSTTProvider:
         *,
         language_hint: str,
         tech_glossary: list[str] | None,
+        model_override: str | None = None,
     ) -> STTResult:
         from faster_whisper import WhisperModel
 
-        if self._model is None:
-            try:
-                self._model = WhisperModel(self._model_size, device="auto", compute_type=self._compute_type)
-            except Exception:  # noqa: BLE001
-                self._model = WhisperModel(self._model_size, device="cpu", compute_type="int8")
+        target_size = model_override or self._model_size
+        if self._model is None or self._loaded_model_size != target_size:
+            self._model = None
+            for candidate_size in dict.fromkeys([target_size, self._fallback_model_size]):
+                try:
+                    self._model = WhisperModel(candidate_size, device="auto", compute_type=self._compute_type)
+                    self._loaded_model_size = candidate_size
+                    break
+                except Exception:  # noqa: BLE001
+                    try:
+                        self._model = WhisperModel(candidate_size, device="cpu", compute_type="int8")
+                        self._loaded_model_size = candidate_size
+                        break
+                    except Exception:  # noqa: BLE001
+                        continue
+            if self._model is None:
+                return STTResult(language="pt-BR" if language_hint == "pt-BR" else "en", words=[], silences=[])
 
         prompt = build_initial_prompt(language_hint, tech_glossary)
         lang_arg = None if language_hint == "auto" else ("pt" if language_hint == "pt-BR" else "en")
@@ -184,6 +201,7 @@ class FasterWhisperSTTProvider:
         *,
         language_hint: str = "auto",
         tech_glossary: list[str] | None = None,
+        model_override: str | None = None,
     ) -> STTResult:
         try:
             import faster_whisper  # noqa: F401
@@ -195,7 +213,9 @@ class FasterWhisperSTTProvider:
             media_path,
             language_hint=language_hint,
             tech_glossary=tech_glossary,
+            model_override=model_override,
         )
 
     async def unload(self) -> None:
         self._model = None
+        self._loaded_model_size = None

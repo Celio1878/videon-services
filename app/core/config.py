@@ -54,6 +54,11 @@ class Settings(BaseSettings):
     ollama_reasoning_model: str = "qwen3.5:9b"
     ollama_coder_model: str = "qwen3.5:9b"
     ollama_fallback_model: str = "llama3.1:latest"
+    ollama_vision_enabled: bool = True
+
+    whisper_model: str = "large-v3-turbo"
+    whisper_fallback_model: str = "small"
+    models_dir: Path = Path("./data/models")
 
     max_vram_gb: float = 6.8
     cors_origins: Annotated[list[str], NoDecode] = Field(

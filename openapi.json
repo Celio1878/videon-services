@@ -1,6 +1,29 @@
 {
   "components": {
     "schemas": {
+      "AssetDeleteResponse": {
+        "properties": {
+          "asset_id": {
+            "title": "Asset Id",
+            "type": "string"
+          },
+          "deleted_scratch_files": {
+            "title": "Deleted Scratch Files",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "asset_id",
+          "deleted_scratch_files"
+        ],
+        "title": "AssetDeleteResponse",
+        "type": "object"
+      },
       "DirectRequest": {
         "properties": {
           "archetype": {
@@ -37,6 +60,17 @@
             },
             "title": "Tech Glossary",
             "type": "array"
+          },
+          "whisper_model": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "small",
+              "medium",
+              "large-v3-turbo"
+            ],
+            "title": "Whisper Model",
+            "type": "string"
           }
         },
         "title": "DirectRequest",
@@ -215,6 +249,15 @@
             ],
             "title": "Preset",
             "type": "string"
+          },
+          "video_codec": {
+            "default": "h264",
+            "enum": [
+              "h264",
+              "hevc"
+            ],
+            "title": "Video Codec",
+            "type": "string"
           }
         },
         "title": "ExportRequest",
@@ -323,6 +366,11 @@
             "title": "Audio Tracks",
             "type": "integer"
           },
+          "color_transfer": {
+            "default": "bt709",
+            "title": "Color Transfer",
+            "type": "string"
+          },
           "container_format": {
             "title": "Container Format",
             "type": "string"
@@ -341,6 +389,21 @@
           },
           "id": {
             "title": "Id",
+            "type": "string"
+          },
+          "is_hdr": {
+            "default": false,
+            "title": "Is Hdr",
+            "type": "boolean"
+          },
+          "is_vfr": {
+            "default": false,
+            "title": "Is Vfr",
+            "type": "boolean"
+          },
+          "pix_fmt": {
+            "default": "yuv420p",
+            "title": "Pix Fmt",
             "type": "string"
           },
           "project_id": {
@@ -362,6 +425,11 @@
             "title": "Role",
             "type": "string"
           },
+          "rotation_deg": {
+            "default": 0,
+            "title": "Rotation Deg",
+            "type": "integer"
+          },
           "sha256_head": {
             "title": "Sha256 Head",
             "type": "string"
@@ -373,6 +441,11 @@
           "sync_offset_ms": {
             "title": "Sync Offset Ms",
             "type": "number"
+          },
+          "video_codec": {
+            "default": "h264",
+            "title": "Video Codec",
+            "type": "string"
           },
           "waveform_path": {
             "anyOf": [
@@ -569,6 +642,13 @@
             "title": "Adr Dub Language",
             "type": "string"
           },
+          "bgm_volume_db": {
+            "default": -4.0,
+            "maximum": 0.0,
+            "minimum": -24.0,
+            "title": "Bgm Volume Db",
+            "type": "number"
+          },
           "caption_theme": {
             "default": "bold-amber",
             "enum": [
@@ -610,6 +690,13 @@
             "title": "Interpolate 60Fps",
             "type": "boolean"
           },
+          "intro_outro_fade_sec": {
+            "default": 0.0,
+            "maximum": 2.0,
+            "minimum": 0.0,
+            "title": "Intro Outro Fade Sec",
+            "type": "number"
+          },
           "lufs_target": {
             "default": -14.0,
             "maximum": -9.0,
@@ -635,6 +722,16 @@
             "minimum": 0.0,
             "title": "Saturation",
             "type": "number"
+          },
+          "stabilize_video": {
+            "default": "off",
+            "enum": [
+              "off",
+              "mild",
+              "strong"
+            ],
+            "title": "Stabilize Video",
+            "type": "string"
           },
           "upscaler": {
             "default": "lanczos_cas",
@@ -703,6 +800,44 @@
           "name"
         ],
         "title": "ProjectCreateRequest",
+        "type": "object"
+      },
+      "ProjectDeleteResponse": {
+        "properties": {
+          "deleted_assets": {
+            "title": "Deleted Assets",
+            "type": "integer"
+          },
+          "deleted_exports_dir": {
+            "title": "Deleted Exports Dir",
+            "type": "boolean"
+          },
+          "deleted_jobs": {
+            "title": "Deleted Jobs",
+            "type": "integer"
+          },
+          "deleted_revisions": {
+            "title": "Deleted Revisions",
+            "type": "integer"
+          },
+          "deleted_scratch_files": {
+            "title": "Deleted Scratch Files",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "deleted_assets",
+          "deleted_revisions",
+          "deleted_jobs",
+          "deleted_scratch_files",
+          "deleted_exports_dir"
+        ],
+        "title": "ProjectDeleteResponse",
         "type": "object"
       },
       "ProjectResponse": {
@@ -831,6 +966,53 @@
         "title": "ReadyResponse",
         "type": "object"
       },
+      "ShortCreateRequest": {
+        "properties": {
+          "end_ms": {
+            "exclusiveMinimum": 0.0,
+            "title": "End Ms",
+            "type": "integer"
+          },
+          "layout_mode": {
+            "default": "single-face",
+            "enum": [
+              "single-face",
+              "split-screen"
+            ],
+            "title": "Layout Mode",
+            "type": "string"
+          },
+          "media_asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media Asset Id"
+          },
+          "start_ms": {
+            "minimum": 0.0,
+            "title": "Start Ms",
+            "type": "integer"
+          },
+          "title": {
+            "maxLength": 140,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "start_ms",
+          "end_ms"
+        ],
+        "title": "ShortCreateRequest",
+        "type": "object"
+      },
       "ShortUpdateRequest": {
         "properties": {
           "approved": {
@@ -843,6 +1025,18 @@
               }
             ],
             "title": "Approved"
+          },
+          "end_ms": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Ms"
           },
           "layout_mode": {
             "anyOf": [
@@ -858,6 +1052,31 @@
               }
             ],
             "title": "Layout Mode"
+          },
+          "start_ms": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Ms"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 140,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
           }
         },
         "title": "ShortUpdateRequest",
@@ -967,6 +1186,194 @@
         "title": "ThumbnailBackendsResponse",
         "type": "object"
       },
+      "ThumbnailCandidateItem": {
+        "properties": {
+          "combined_score": {
+            "title": "Combined Score",
+            "type": "number"
+          },
+          "exposure_score": {
+            "title": "Exposure Score",
+            "type": "number"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "frame_pct": {
+            "title": "Frame Pct",
+            "type": "number"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "preview_url": {
+            "title": "Preview Url",
+            "type": "string"
+          },
+          "sharpness_score": {
+            "title": "Sharpness Score",
+            "type": "number"
+          },
+          "timestamp_sec": {
+            "title": "Timestamp Sec",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "filename",
+          "frame_pct",
+          "timestamp_sec",
+          "sharpness_score",
+          "exposure_score",
+          "combined_score",
+          "label",
+          "preview_url"
+        ],
+        "title": "ThumbnailCandidateItem",
+        "type": "object"
+      },
+      "ThumbnailCandidatesResponse": {
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/ThumbnailCandidateItem"
+            },
+            "title": "Candidates",
+            "type": "array"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "candidates"
+        ],
+        "title": "ThumbnailCandidatesResponse",
+        "type": "object"
+      },
+      "ThumbnailDeleteResponse": {
+        "properties": {
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "removed": {
+            "title": "Removed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "project_id",
+          "filename",
+          "removed"
+        ],
+        "title": "ThumbnailDeleteResponse",
+        "type": "object"
+      },
+      "ThumbnailPlatformInfo": {
+        "properties": {
+          "aspect": {
+            "title": "Aspect",
+            "type": "string"
+          },
+          "default_style": {
+            "title": "Default Style",
+            "type": "string"
+          },
+          "height": {
+            "title": "Height",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "safe_zone_note": {
+            "title": "Safe Zone Note",
+            "type": "string"
+          },
+          "width": {
+            "title": "Width",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "aspect",
+          "width",
+          "height",
+          "default_style",
+          "safe_zone_note"
+        ],
+        "title": "ThumbnailPlatformInfo",
+        "type": "object"
+      },
+      "ThumbnailPresetsResponse": {
+        "properties": {
+          "backends": {
+            "items": {
+              "$ref": "#/components/schemas/ThumbnailBackendInfo"
+            },
+            "title": "Backends",
+            "type": "array"
+          },
+          "formats": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Formats",
+            "type": "array"
+          },
+          "platforms": {
+            "items": {
+              "$ref": "#/components/schemas/ThumbnailPlatformInfo"
+            },
+            "title": "Platforms",
+            "type": "array"
+          },
+          "styles": {
+            "items": {
+              "$ref": "#/components/schemas/ThumbnailStyleInfo"
+            },
+            "title": "Styles",
+            "type": "array"
+          },
+          "themes": {
+            "items": {
+              "$ref": "#/components/schemas/ThumbnailThemeInfo"
+            },
+            "title": "Themes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "platforms",
+          "styles",
+          "themes",
+          "formats",
+          "backends"
+        ],
+        "title": "ThumbnailPresetsResponse",
+        "type": "object"
+      },
       "ThumbnailRegenerateRequest": {
         "properties": {
           "backend": {
@@ -984,6 +1391,27 @@
             "default": "",
             "maxLength": 36,
             "title": "Badge",
+            "type": "string"
+          },
+          "brand_handle": {
+            "default": "",
+            "maxLength": 40,
+            "title": "Brand Handle",
+            "type": "string"
+          },
+          "enhance_frame": {
+            "default": true,
+            "title": "Enhance Frame",
+            "type": "boolean"
+          },
+          "format": {
+            "default": "png",
+            "enum": [
+              "png",
+              "jpg",
+              "webp"
+            ],
+            "title": "Format",
             "type": "string"
           },
           "frame_pct": {
@@ -1015,10 +1443,82 @@
             "title": "Overlay Text",
             "type": "boolean"
           },
+          "platform": {
+            "default": "youtube",
+            "enum": [
+              "youtube",
+              "shorts_reels",
+              "linkedin_feed",
+              "social_square",
+              "instagram_portrait",
+              "twitch_vod",
+              "x_twitter"
+            ],
+            "title": "Platform",
+            "type": "string"
+          },
+          "platforms": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "youtube",
+                    "shorts_reels",
+                    "linkedin_feed",
+                    "social_square",
+                    "instagram_portrait",
+                    "twitch_vod",
+                    "x_twitter"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Platforms"
+          },
           "prompt": {
             "default": "",
             "maxLength": 400,
             "title": "Prompt",
+            "type": "string"
+          },
+          "secondary_frame_pct": {
+            "anyOf": [
+              {
+                "maximum": 0.95,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secondary Frame Pct"
+          },
+          "style": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "youtube_bold_impact",
+              "linkedin_editorial",
+              "twitch_neon_hud",
+              "x_minimal_punch",
+              "split_screen_collage",
+              "magazine_cover",
+              "dark_duotone_tech",
+              "clean_photo_first"
+            ],
+            "title": "Style",
+            "type": "string"
+          },
+          "subheadline": {
+            "default": "",
+            "maxLength": 120,
+            "title": "Subheadline",
             "type": "string"
           },
           "theme": {
@@ -1077,6 +1577,11 @@
             ],
             "title": "Fallback Reason"
           },
+          "format": {
+            "default": "png",
+            "title": "Format",
+            "type": "string"
+          },
           "headline": {
             "title": "Headline",
             "type": "string"
@@ -1084,6 +1589,18 @@
           "height": {
             "title": "Height",
             "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ThumbnailVariantItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "platform": {
+            "default": "youtube",
+            "title": "Platform",
+            "type": "string"
           },
           "project_id": {
             "title": "Project Id",
@@ -1095,6 +1612,21 @@
           },
           "relpath": {
             "title": "Relpath",
+            "type": "string"
+          },
+          "size_bytes": {
+            "default": 0,
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "style_used": {
+            "default": "youtube_bold_impact",
+            "title": "Style Used",
+            "type": "string"
+          },
+          "subheadline": {
+            "default": "",
+            "title": "Subheadline",
             "type": "string"
           },
           "url": {
@@ -1122,6 +1654,115 @@
         "title": "ThumbnailRegenerateResponse",
         "type": "object"
       },
+      "ThumbnailStyleInfo": {
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "font_family": {
+            "title": "Font Family",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "description",
+          "font_family"
+        ],
+        "title": "ThumbnailStyleInfo",
+        "type": "object"
+      },
+      "ThumbnailThemeInfo": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label"
+        ],
+        "title": "ThumbnailThemeInfo",
+        "type": "object"
+      },
+      "ThumbnailVariantItem": {
+        "properties": {
+          "badge": {
+            "title": "Badge",
+            "type": "string"
+          },
+          "format": {
+            "title": "Format",
+            "type": "string"
+          },
+          "headline": {
+            "title": "Headline",
+            "type": "string"
+          },
+          "height": {
+            "title": "Height",
+            "type": "integer"
+          },
+          "platform": {
+            "title": "Platform",
+            "type": "string"
+          },
+          "relpath": {
+            "title": "Relpath",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "style_used": {
+            "title": "Style Used",
+            "type": "string"
+          },
+          "subheadline": {
+            "title": "Subheadline",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          },
+          "width": {
+            "title": "Width",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "platform",
+          "style_used",
+          "format",
+          "relpath",
+          "url",
+          "width",
+          "height",
+          "size_bytes",
+          "headline",
+          "subheadline",
+          "badge"
+        ],
+        "title": "ThumbnailVariantItem",
+        "type": "object"
+      },
       "TimelineEditRequest": {
         "properties": {
           "accepted": {
@@ -1140,7 +1781,16 @@
               "delete_words",
               "restore_words",
               "toggle_cut",
-              "set_zoom"
+              "set_zoom",
+              "split_clip",
+              "trim_clip",
+              "reorder_clip",
+              "toggle_clip",
+              "delete_clip",
+              "set_speed",
+              "set_transition",
+              "add_overlay",
+              "delete_overlay"
             ],
             "title": "Action",
             "type": "string"
@@ -1156,6 +1806,19 @@
             ],
             "title": "Clip Id"
           },
+          "crossfade_ms": {
+            "anyOf": [
+              {
+                "maximum": 1000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Crossfade Ms"
+          },
           "cut_id": {
             "anyOf": [
               {
@@ -1166,6 +1829,171 @@
               }
             ],
             "title": "Cut Id"
+          },
+          "direction": {
+            "anyOf": [
+              {
+                "enum": [
+                  "left",
+                  "right"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Direction"
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "overlay_body": {
+            "anyOf": [
+              {
+                "maxLength": 240,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overlay Body"
+          },
+          "overlay_end_ms": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overlay End Ms"
+          },
+          "overlay_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overlay Id"
+          },
+          "overlay_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "lower-third",
+                  "chapter"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overlay Kind"
+          },
+          "overlay_start_ms": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overlay Start Ms"
+          },
+          "overlay_title": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overlay Title"
+          },
+          "source_in_ms": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source In Ms"
+          },
+          "source_out_ms": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Out Ms"
+          },
+          "speed": {
+            "anyOf": [
+              {
+                "maximum": 2.0,
+                "minimum": 0.5,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speed"
+          },
+          "split_at_ms": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Split At Ms"
+          },
+          "transition_type": {
+            "anyOf": [
+              {
+                "enum": [
+                  "cut",
+                  "crossfade",
+                  "fadeblack"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Transition Type"
           },
           "word_ids": {
             "items": {
@@ -1662,6 +2490,56 @@
       }
     },
     "/api/projects/{project_id}": {
+      "delete": {
+        "operationId": "delete_project_api_projects__project_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "delete_exports",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Delete Exports",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Project",
+        "tags": [
+          "projects"
+        ]
+      },
       "get": {
         "operationId": "get_project_api_projects__project_id__get",
         "parameters": [
@@ -1744,6 +2622,57 @@
           }
         },
         "summary": "List Project Assets",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/assets/{asset_id}": {
+      "delete": {
+        "operationId": "delete_project_asset_api_projects__project_id__assets__asset_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "title": "Asset Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetDeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Project Asset",
         "tags": [
           "ingest"
         ]
@@ -2175,6 +3104,58 @@
         "tags": [
           "shorts"
         ]
+      },
+      "post": {
+        "operationId": "create_short_api_projects__project_id__shorts_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShortCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Short Api Projects  Project Id  Shorts Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Short",
+        "tags": [
+          "shorts"
+        ]
       }
     },
     "/api/projects/{project_id}/sync": {
@@ -2233,6 +3214,97 @@
         ]
       }
     },
+    "/api/projects/{project_id}/thumbnail/candidates": {
+      "get": {
+        "operationId": "get_thumbnail_candidates_api_projects__project_id__thumbnail_candidates_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThumbnailCandidatesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Thumbnail Candidates",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/thumbnail/candidates/{filename}": {
+      "get": {
+        "operationId": "serve_thumbnail_candidate_api_projects__project_id__thumbnail_candidates__filename__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "filename",
+            "required": true,
+            "schema": {
+              "title": "Filename",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Serve Thumbnail Candidate",
+        "tags": [
+          "export"
+        ]
+      }
+    },
     "/api/projects/{project_id}/thumbnail/regenerate": {
       "post": {
         "operationId": "regenerate_thumbnail_api_projects__project_id__thumbnail_regenerate_post",
@@ -2280,6 +3352,73 @@
           }
         },
         "summary": "Regenerate Thumbnail",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/thumbnails/{filename}": {
+      "delete": {
+        "operationId": "delete_project_thumbnail_api_projects__project_id__thumbnails__filename__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "filename",
+            "required": true,
+            "schema": {
+              "title": "Filename",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "output_dir",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Output Dir"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThumbnailDeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Project Thumbnail",
         "tags": [
           "export"
         ]
@@ -2472,6 +3611,48 @@
       }
     },
     "/api/shorts/{short_id}": {
+      "delete": {
+        "operationId": "delete_short_api_shorts__short_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "short_id",
+            "required": true,
+            "schema": {
+              "title": "Short Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Short Api Shorts  Short Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Short",
+        "tags": [
+          "shorts"
+        ]
+      },
       "patch": {
         "operationId": "update_short_api_shorts__short_id__patch",
         "parameters": [
@@ -2541,6 +3722,27 @@
           }
         },
         "summary": "List Thumbnail Backends",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/thumbnails/presets": {
+      "get": {
+        "operationId": "list_thumbnail_presets_api_thumbnails_presets_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThumbnailPresetsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Thumbnail Presets",
         "tags": [
           "export"
         ]

@@ -30,6 +30,9 @@ class FFmpegCapabilities:
     hevc_nvenc: bool
     dnxhr: bool
     has_ass_filter: bool = True
+    has_hdr_tonemap: bool = False
+    has_vidstab: bool = False
+    nvenc_detail: str | None = None
 
 
 class MediaRunner(Protocol):
@@ -70,8 +73,8 @@ class SubprocessFFmpegRunner:
         self._ffprobe = _resolve_binary(ffprobe_bin)
         self._cached_caps: FFmpegCapabilities | None = None
 
-    def _probe_nvenc_runtime(self, codec: str) -> bool:
-        """Run a 1-frame lavfi encode to confirm driver NVENC API compatibility."""
+    def _probe_nvenc_runtime(self, codec: str) -> tuple[bool, str | None]:
+        """Run a 1-frame lavfi encode to confirm driver NVENC API compatibility and capture reason on failure."""
         try:
             proc = subprocess.run(
                 [
@@ -79,11 +82,11 @@ class SubprocessFFmpegRunner:
                     "-y",
                     "-hide_banner",
                     "-loglevel",
-                    "error",
+                    "warning",
                     "-f",
                     "lavfi",
                     "-i",
-                    "color=c=black:s=160x120:d=0.05",
+                    "color=c=black:s=256x144:d=0.05",
                     "-frames:v",
                     "1",
                     "-c:v",
@@ -98,9 +101,19 @@ class SubprocessFFmpegRunner:
                 check=False,
                 timeout=10,
             )
-            return proc.returncode == 0
-        except Exception:  # noqa: BLE001
-            return False
+            if proc.returncode == 0:
+                return True, None
+            detail = next(
+                (
+                    line.strip()
+                    for line in proc.stderr.splitlines()
+                    if "driver" in line.lower() or "nvenc" in line.lower()
+                ),
+                proc.stderr.strip()[:220] or f"{codec} failed ({proc.returncode})",
+            )
+            return False, detail
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)[:220]
 
     def capabilities(self) -> FFmpegCapabilities:
         if self._cached_caps is not None:
@@ -111,6 +124,9 @@ class SubprocessFFmpegRunner:
         hevc_nvenc = False
         dnxhr = False
         has_ass_filter = False
+        has_hdr_tonemap = False
+        has_vidstab = False
+        nvenc_detail: str | None = None
         if has_ffmpeg:
             proc = subprocess.run(
                 [self._ffmpeg, "-hide_banner", "-encoders"],
@@ -121,8 +137,12 @@ class SubprocessFFmpegRunner:
                 timeout=10,
             )
             out = proc.stdout
-            h264_nvenc = "h264_nvenc" in out and self._probe_nvenc_runtime("h264_nvenc")
-            hevc_nvenc = "hevc_nvenc" in out and self._probe_nvenc_runtime("hevc_nvenc")
+            if "h264_nvenc" in out:
+                h264_nvenc, nvenc_detail = self._probe_nvenc_runtime("h264_nvenc")
+            if "hevc_nvenc" in out:
+                hevc_nvenc, hevc_err = self._probe_nvenc_runtime("hevc_nvenc")
+                if not nvenc_detail and not hevc_nvenc:
+                    nvenc_detail = hevc_err
             dnxhr = "dnxhd" in out
 
             flt = subprocess.run(
@@ -134,6 +154,8 @@ class SubprocessFFmpegRunner:
                 timeout=10,
             )
             has_ass_filter = " ass " in flt.stdout
+            has_hdr_tonemap = " zscale " in flt.stdout and " tonemap " in flt.stdout
+            has_vidstab = " vidstabdetect " in flt.stdout and " vidstabtransform " in flt.stdout
         self._cached_caps = FFmpegCapabilities(
             ffmpeg_available=has_ffmpeg,
             ffprobe_available=has_ffprobe,
@@ -141,6 +163,9 @@ class SubprocessFFmpegRunner:
             hevc_nvenc=hevc_nvenc,
             dnxhr=dnxhr,
             has_ass_filter=has_ass_filter,
+            has_hdr_tonemap=has_hdr_tonemap,
+            has_vidstab=has_vidstab,
+            nvenc_detail=nvenc_detail,
         )
         return self._cached_caps
 
@@ -184,6 +209,13 @@ class SubprocessFFmpegRunner:
             on_process_start(proc)
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        except TimeoutError as exc:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            raise RuntimeError(f"ffmpeg timed out after {timeout_sec:.0f}s (cmd={sanitized[:6]})") from exc
         finally:
             if on_process_end is not None:
                 on_process_end(proc)

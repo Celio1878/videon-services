@@ -53,11 +53,39 @@ def create_db_engine(settings: Settings) -> Engine:
     return engine
 
 
+_MEDIAASSET_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("video_codec", "VARCHAR NOT NULL DEFAULT 'h264'"),
+    ("pix_fmt", "VARCHAR NOT NULL DEFAULT 'yuv420p'"),
+    ("color_transfer", "VARCHAR NOT NULL DEFAULT 'bt709'"),
+    ("rotation_deg", "INTEGER NOT NULL DEFAULT 0"),
+    ("is_hdr", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("is_vfr", "BOOLEAN NOT NULL DEFAULT 0"),
+)
+
+
+_TIMELINECLIP_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("speed", "FLOAT NOT NULL DEFAULT 1.0"),
+    ("transition_type", "VARCHAR NOT NULL DEFAULT 'cut'"),
+)
+
+
 def init_db(engine: Engine) -> None:
-    """Create tables if not already migrated."""
+    """Create tables if not already migrated and add backward-compatible columns to existing SQLite DBs."""
     from app.models import schema as _schema  # noqa: F401
 
     SQLModel.metadata.create_all(engine)
+
+    if engine.dialect.name == "sqlite":
+        with engine.begin() as conn:
+            for table_name, columns in (
+                ("mediaasset", _MEDIAASSET_MIGRATION_COLUMNS),
+                ("timelineclip", _TIMELINECLIP_MIGRATION_COLUMNS),
+            ):
+                rows = conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
+                existing_cols = {str(r[1]) for r in rows}
+                for col_name, col_def in columns:
+                    if col_name not in existing_cols:
+                        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
 
 
 def check_db_integrity(engine: Engine) -> tuple[bool, str]:

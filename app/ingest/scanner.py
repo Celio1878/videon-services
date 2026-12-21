@@ -40,10 +40,12 @@ def _parse_fps(raw: str) -> float | None:
 
 
 def _extract_rotation_deg(video_stream: dict[str, Any]) -> int:
+    """Return normalized clockwise rotation in {0, 90, 180, 270} from tags or QuickTime Display Matrix."""
     tags = video_stream.get("tags")
     if isinstance(tags, dict) and "rotate" in tags:
         try:
-            return abs(int(float(str(tags["rotate"])))) % 360
+            deg = int(round(float(str(tags["rotate"])))) % 360
+            return deg if deg in (0, 90, 180, 270) else 0
         except ValueError:
             pass
     side_data = video_stream.get("side_data_list")
@@ -51,10 +53,28 @@ def _extract_rotation_deg(video_stream: dict[str, Any]) -> int:
         for item in side_data:
             if isinstance(item, dict) and "rotation" in item:
                 try:
-                    return abs(int(float(str(item["rotation"])))) % 360
+                    deg = int(round(float(str(item["rotation"])))) % 360
+                    return deg if deg in (0, 90, 180, 270) else 0
                 except ValueError:
                     pass
     return 0
+
+
+def _is_hdr_stream(video_stream: dict[str, Any]) -> bool:
+    transfer = str(video_stream.get("color_transfer", "") or "").lower()
+    if transfer in {"arib-std-b67", "smpte2084"}:
+        return True
+    pix_fmt = str(video_stream.get("pix_fmt", "") or "").lower()
+    primaries = str(video_stream.get("color_primaries", "") or "").lower()
+    return any(tok in pix_fmt for tok in ("10le", "10be", "p010")) and primaries == "bt2020"
+
+
+def _is_vfr_stream(video_stream: dict[str, Any]) -> bool:
+    avg_fps = _parse_fps(str(video_stream.get("avg_frame_rate", "")))
+    r_fps = _parse_fps(str(video_stream.get("r_frame_rate", "")))
+    if avg_fps is None or r_fps is None:
+        return False
+    return abs(avg_fps - r_fps) > 0.05
 
 
 async def scan_media_assets(
@@ -77,13 +97,27 @@ async def scan_media_assets(
         streams = list(probe_data.get("streams", []))
         fmt = dict(probe_data.get("format", {}))
 
-        video_stream: dict[str, Any] = next((s for s in streams if s.get("codec_type") == "video"), {})
+        video_streams = [s for s in streams if s.get("codec_type") == "video"]
+        video_stream: dict[str, Any] = next(
+            (
+                s
+                for s in video_streams
+                if not (isinstance(s.get("disposition"), dict) and int(s["disposition"].get("attached_pic", 0)) == 1)
+            ),
+            video_streams[0] if video_streams else {},
+        )
         audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
         is_audio_only = (not video_stream) and len(audio_streams) > 0
 
         if is_audio_only:
             fps = 0.0
             disp_w, disp_h = 0, 0
+            video_codec = "none"
+            pix_fmt = "none"
+            color_transfer = "none"
+            rotation_deg = 0
+            is_hdr = False
+            is_vfr = False
         else:
             fps = (
                 _parse_fps(str(video_stream.get("avg_frame_rate", "")))
@@ -92,10 +126,16 @@ async def scan_media_assets(
             )
             raw_w = int(video_stream.get("width", 1920))
             raw_h = int(video_stream.get("height", 1080))
-            if _extract_rotation_deg(video_stream) in (90, 270):
+            rotation_deg = _extract_rotation_deg(video_stream)
+            if rotation_deg in (90, 270):
                 disp_w, disp_h = raw_h, raw_w
             else:
                 disp_w, disp_h = raw_w, raw_h
+            video_codec = str(video_stream.get("codec_name") or "h264").lower()
+            pix_fmt = str(video_stream.get("pix_fmt") or "yuv420p").lower()
+            color_transfer = str(video_stream.get("color_transfer") or "bt709").lower()
+            is_hdr = _is_hdr_stream(video_stream)
+            is_vfr = _is_vfr_stream(video_stream)
 
         dur_raw = (
             fmt.get("duration")
@@ -111,6 +151,12 @@ async def scan_media_assets(
             source_path=str(resolved),
             sha256_head=_partial_sha256(resolved),
             container_format=resolved.suffix.lstrip(".").lower() or "mp4",
+            video_codec=video_codec,
+            pix_fmt=pix_fmt,
+            color_transfer=color_transfer,
+            rotation_deg=rotation_deg,
+            is_hdr=is_hdr,
+            is_vfr=is_vfr,
             width=disp_w,
             height=disp_h,
             fps=fps,

@@ -43,6 +43,12 @@ class MediaAsset(SQLModel, table=True):
     source_path: str
     sha256_head: str
     container_format: str = "mkv"
+    video_codec: str = "h264"
+    pix_fmt: str = "yuv420p"
+    color_transfer: str = "bt709"
+    rotation_deg: int = 0
+    is_hdr: bool = False
+    is_vfr: bool = False
     width: int = 1920
     height: int = 1080
     fps: float = 60.0
@@ -93,6 +99,8 @@ class TimelineClip(SQLModel, table=True):
     zoom_center_x: float = 0.5
     zoom_center_y: float = 0.5
     pip_corner: str = "bottom-right"
+    speed: float = 1.0
+    transition_type: str = "cut"  # cut | crossfade | fadeblack
     crossfade_ms: int = 20
     enabled: bool = True
 

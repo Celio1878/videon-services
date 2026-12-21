@@ -87,9 +87,16 @@ def detect_active_sets_from_energy(
     cxs = np.array([s[2] for s in samples], dtype=np.float32)
     cys = np.array([s[3] for s in samples], dtype=np.float32)
 
-    # Smooth over ~3s window based on sample spacing
+    # Long-video consolidation (5+ min recordings): reduce micro-fragmentation into clean sets
+    if duration_ms > 300_000:
+        min_set_ms = max(min_set_ms, 5000)
+        merge_gap_ms = max(merge_gap_ms, 9000)
+        smooth_target_ms = 4000.0
+    else:
+        smooth_target_ms = 3000.0
+
     avg_step_ms = max(250, int((times[-1] - times[0]) / max(1, len(times) - 1))) if len(times) > 1 else 1000
-    win_n = max(1, min(len(energies), int(round(3000.0 / avg_step_ms))))
+    win_n = max(1, min(len(energies), int(round(smooth_target_ms / avg_step_ms))))
     if win_n > 1:
         kernel = np.ones(win_n, dtype=np.float32) / float(win_n)
         smooth = np.convolve(energies, kernel, mode="same")
@@ -141,6 +148,16 @@ def detect_active_sets_from_energy(
             merged_idx[-1] = (prev_s, e_i)
         else:
             merged_idx.append((s_i, e_i))
+
+    # Cap excessive noisy sets (> 16 per single clip) by merging the smallest gap pairs
+    while len(merged_idx) > 16:
+        best_gap_pos = min(
+            range(len(merged_idx) - 1),
+            key=lambda i: int(times[merged_idx[i + 1][0]]) - int(times[merged_idx[i][1]]),
+        )
+        left_s, _left_e = merged_idx[best_gap_pos]
+        _right_s, right_e = merged_idx[best_gap_pos + 1]
+        merged_idx[best_gap_pos : best_gap_pos + 2] = [(left_s, right_e)]
 
     windows: list[ActiveSetWindow] = []
     for s_i, e_i in merged_idx:
@@ -282,11 +299,32 @@ async def ffmpeg_gym_motion_fallback(media_path: str, runner: MediaRunner | None
     )
 
 
-class OpenCVVisionAnalyzer:
-    """Open-source OpenCV frame-diff/Haar + FFmpeg scdet analyzer."""
+def _apply_orientation_if_needed(frame: Any, orient_meta_deg: int, auto_enabled: bool) -> Any:
+    """Rotate frame explicitly when OpenCV build does not auto-apply QuickTime Display Matrix rotation."""
+    if auto_enabled or orient_meta_deg not in (90, 180, 270):
+        return frame
+    import cv2
 
-    def __init__(self, media_runner: MediaRunner | None = None) -> None:
+    if orient_meta_deg == 180:
+        return cv2.rotate(frame, cv2.ROTATE_180)
+    if orient_meta_deg == 90:
+        return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+    return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+
+class OpenCVVisionAnalyzer:
+    """Open-source OpenCV YuNet/Haar + HSV histogram scene-cut + FFmpeg scdet analyzer."""
+
+    def __init__(self, media_runner: MediaRunner | None = None, *, models_dir: Path | None = None) -> None:
         self._runner = media_runner
+        self._models_dir = models_dir
+
+    def _find_yunet_model(self) -> Path | None:
+        candidates = [
+            *([] if self._models_dir is None else [self._models_dir / "face_detection_yunet_2023mar.onnx"]),
+            Path("./data/models/face_detection_yunet_2023mar.onnx"),
+        ]
+        return next((p for p in candidates if p.is_file()), None)
 
     def _analyze_sync(self, media_path: str, *, archetype: str) -> VisionAnalysisResult:
         import cv2
@@ -295,24 +333,44 @@ class OpenCVVisionAnalyzer:
         if not cap.isOpened():
             return VisionAnalysisResult()
         try:
+            orient_prop = getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", None)
+            orient_meta_prop = getattr(cv2, "CAP_PROP_ORIENTATION_META", None)
+            if orient_prop is not None:
+                cap.set(orient_prop, 1)
+            auto_enabled = bool(orient_prop is not None and float(cap.get(orient_prop) or 0.0) >= 0.5)
+            orient_meta_deg = (
+                int(round(float(cap.get(orient_meta_prop) or 0.0))) % 360 if orient_meta_prop is not None else 0
+            )
+
             fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
             if fps < 1.0 or fps > 240.0:
                 fps = 30.0
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             duration_ms = int((total_frames / max(fps, 1.0)) * 1000) if total_frames > 0 else 0
 
-            # Sample ~2 fps, capped at 240 frames so long videos stay fast
+            # Sample ~2 fps; raise cap to 900 frames for long gym-workout recordings so sets stay well-resolved
+            max_samples = 900 if archetype == "gym-workout" else 240
             target_step = max(1, int(round(fps / 2.0)))
             if total_frames > 0:
-                target_step = max(target_step, total_frames // 240)
+                target_step = max(target_step, total_frames // max_samples)
+
+            yunet_path = self._find_yunet_model()
+            yunet_detector = None
+            if yunet_path is not None and hasattr(cv2, "FaceDetectorYN"):
+                try:
+                    yunet_detector = cv2.FaceDetectorYN.create(str(yunet_path), "", (320, 180), 0.75, 0.3, 10)
+                except Exception:  # noqa: BLE001
+                    yunet_detector = None
 
             cv2_data = getattr(cv2, "data", None)
             haarcascades = getattr(cv2_data, "haarcascades", "") if cv2_data is not None else ""
             cascade_path = f"{haarcascades}haarcascade_frontalface_default.xml" if haarcascades else ""
-            face_cascade = cv2.CascadeClassifier(cascade_path) if cascade_path else None
+            face_cascade = cv2.CascadeClassifier(cascade_path) if (yunet_detector is None and cascade_path) else None
 
             prev_gray: npt.NDArray[Any] | None = None
+            prev_hist: npt.NDArray[Any] | None = None
             diffs: list[tuple[int, float]] = []
+            hist_dists: list[tuple[int, float]] = []
             motion_samples: list[tuple[int, float, float, float]] = []
             raw_faces: list[CropKeyframe] = []
             motion_track: list[CropKeyframe] = []
@@ -327,22 +385,43 @@ class OpenCVVisionAnalyzer:
                     ret, frame = cap.retrieve()
                     if not ret or frame is None:
                         break
+                    frame = _apply_orientation_if_needed(frame, orient_meta_deg, auto_enabled)
                     t_ms = int((frame_idx / fps) * 1000)
                     small = cv2.resize(frame, (320, 180))
                     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+                    hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+                    cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
 
                     if prev_gray is not None:
                         diff = cv2.absdiff(gray, prev_gray)
                         score = float(np.mean(diff))
                         diffs.append((t_ms, score))
+                        if prev_hist is not None:
+                            hdist = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA))
+                            hist_dists.append((t_ms, hdist))
                         cx_m, cy_m = _compute_motion_centroid(diff)
                         motion_samples.append((t_ms, score, cx_m, cy_m))
                         motion_track.append(CropKeyframe(time_ms=t_ms, center_x=cx_m, center_y=cy_m, zoom=1.04))
                         diff_f = diff.astype(np.float32)
                         diff_accum = diff_f if diff_accum is None else (diff_accum + diff_f)
                     prev_gray = gray
+                    prev_hist = hist
 
-                    if face_cascade is not None and not face_cascade.empty():
+                    if yunet_detector is not None:
+                        _ok_det, faces_y = yunet_detector.detect(small)
+                        if faces_y is not None and len(faces_y) > 0:
+                            best = max(faces_y, key=lambda f: float(f[2]) * float(f[3]))
+                            x, y, w, h = float(best[0]), float(best[1]), float(best[2]), float(best[3])
+                            raw_faces.append(
+                                CropKeyframe(
+                                    time_ms=t_ms,
+                                    center_x=round(min(max((x + w / 2.0) / 320.0, 0.0), 1.0), 4),
+                                    center_y=round(min(max((y + h / 2.0) / 180.0, 0.0), 1.0), 4),
+                                    zoom=1.05,
+                                )
+                            )
+                    elif face_cascade is not None and not face_cascade.empty():
                         faces = face_cascade.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=4, minSize=(24, 24))
                         if len(faces) > 0:
                             x, y, w, h = max(faces, key=lambda f: int(f[2]) * int(f[3]))
@@ -363,12 +442,18 @@ class OpenCVVisionAnalyzer:
 
         shot_boundaries_ms: list[int] = [0]
         motion_peaks_ms: list[int] = []
+        if hist_dists:
+            # HSV Bhattacharyya distance catches real scene cuts while ignoring lighting flicker
+            for t_ms, hdist in hist_dists:
+                if hdist >= 0.42 and t_ms - shot_boundaries_ms[-1] >= 1500:
+                    shot_boundaries_ms.append(t_ms)
         if diffs:
             vals = np.array([d[1] for d in diffs], dtype=np.float32)
             thresh = float(np.mean(vals) + 2.0 * np.std(vals))
-            for t_ms, sc in diffs:
-                if sc >= thresh and t_ms - shot_boundaries_ms[-1] >= 1500:
-                    shot_boundaries_ms.append(t_ms)
+            if len(shot_boundaries_ms) <= 1:
+                for t_ms, sc in diffs:
+                    if sc >= thresh and t_ms - shot_boundaries_ms[-1] >= 1500:
+                        shot_boundaries_ms.append(t_ms)
             # Top motion peaks spaced >= 4s apart
             for t_ms, _sc in sorted(diffs, key=lambda item: item[1], reverse=True):
                 if all(abs(t_ms - p) >= 4000 for p in motion_peaks_ms):

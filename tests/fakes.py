@@ -87,6 +87,7 @@ class FakeSTTProvider:
         *,
         language_hint: str = "auto",
         tech_glossary: list[str] | None = None,
+        model_override: str | None = None,
     ) -> STTResult:
         return STTResult(
             language="pt-BR" if language_hint in ("auto", "pt-BR") else "en",
@@ -110,10 +111,14 @@ class FakeSTTProvider:
         transcript_text: str,
         user_prompt: str,
         language: str,
+        platform: str = "youtube",
+        style: str = "auto",
+        frame_image_path: Any | None = None,
     ) -> dict[str, Any]:
         return {
             "headline": f"{project_name} // AI Hook",
-            "badge": f"VIDEON // {archetype.upper()}",
+            "subheadline": f"{archetype} · {platform} ({style})",
+            "badge": f"VIDEON // {archetype.upper()}"[:24],
             "visual_prompt": user_prompt.strip() or f"Cinematic dark studio backdrop for {archetype}, no text",
             "frame_pct": 0.35,
         }
@@ -153,10 +158,14 @@ class FakeVisionAnalyzer:
         transcript_text: str,
         user_prompt: str,
         language: str,
+        platform: str = "youtube",
+        style: str = "auto",
+        frame_image_path: Any | None = None,
     ) -> dict[str, Any]:
         return {
             "headline": f"{project_name} // AI Hook",
-            "badge": f"VIDEON // {archetype.upper()}",
+            "subheadline": f"{archetype} · {platform} ({style})",
+            "badge": f"VIDEON // {archetype.upper()}"[:24],
             "visual_prompt": user_prompt.strip() or f"Cinematic dark studio backdrop for {archetype}, no text",
             "frame_pct": 0.35,
         }
@@ -179,6 +188,7 @@ class FakeLLMProvider:
         transcript_text: str,
         duration_ms: int,
         language: str,
+        keyframe_paths: list[Any] | None = None,
     ) -> DirectorPlan:
         return DirectorPlan(
             summary_en=f"Edited {archetype} session at 1440p 60fps.",
@@ -215,10 +225,14 @@ class FakeLLMProvider:
         transcript_text: str,
         user_prompt: str,
         language: str,
+        platform: str = "youtube",
+        style: str = "auto",
+        frame_image_path: Any | None = None,
     ) -> dict[str, Any]:
         return {
             "headline": f"{project_name} // AI Hook",
-            "badge": f"VIDEON // {archetype.upper()}",
+            "subheadline": f"{archetype} · {platform} ({style})",
+            "badge": f"VIDEON // {archetype.upper()}"[:24],
             "visual_prompt": user_prompt.strip() or f"Cinematic dark studio backdrop for {archetype}, no text",
             "frame_pct": 0.35,
         }

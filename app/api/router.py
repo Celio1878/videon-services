@@ -27,13 +27,23 @@ from app.core.security import (
 from app.export.nle import export_fcpxml, export_mlt, export_otio, write_delivery_manifest
 from app.extras.enhancers import (
     extract_video_frame_for_thumbnail,
-    generate_thumbnail_png,
     run_frame_interpolation_stage,
     run_super_resolution_stage,
     run_webcam_matting_stage,
     synthesize_adr_voiceover_stage,
 )
-from app.extras.thumbnails import detect_thumbnail_backends, regenerate_project_thumbnail
+from app.extras.thumbnails import (
+    DEFAULT_STYLE_BY_ARCHETYPE,
+    DEFAULT_THEME_BY_ARCHETYPE,
+    ThumbnailPlatformId,
+    build_thumbnail_presets_payload,
+    composite_social_thumbnail,
+    detect_thumbnail_backends,
+    extract_smart_keyframes,
+    regenerate_project_thumbnail,
+    resolve_concrete_style,
+    save_thumbnail_image,
+)
 from app.graphics.renderer import (
     build_ass_subtitles,
     remap_cues_to_clips,
@@ -45,6 +55,7 @@ from app.ingest.scanner import scan_media_assets
 from app.ingest.sync import compute_audio_lag_ms, extract_mono_wav_for_sync, read_mono_wav_float32
 from app.jobs.queue import JobCancelledError
 from app.models.dto import (
+    AssetDeleteResponse,
     DirectRequest,
     ExportArtifactItem,
     ExportArtifactListResponse,
@@ -61,14 +72,21 @@ from app.models.dto import (
     PairingStartResponse,
     PostProdUpdateRequest,
     ProjectCreateRequest,
+    ProjectDeleteResponse,
     ProjectResponse,
+    ShortCreateRequest,
     ShortUpdateRequest,
     SyncRequest,
     SyncResultItem,
     ThumbnailBackendInfo,
     ThumbnailBackendsResponse,
+    ThumbnailCandidateItem,
+    ThumbnailCandidatesResponse,
+    ThumbnailDeleteResponse,
+    ThumbnailPresetsResponse,
     ThumbnailRegenerateRequest,
     ThumbnailRegenerateResponse,
+    ThumbnailVariantItem,
     TimelineEditRequest,
 )
 from app.models.schema import (
@@ -78,8 +96,10 @@ from app.models.schema import (
     MediaAsset,
     OverlayElement,
     PairedDevice,
+    PipelineStageCheckpoint,
     Project,
     RenderJob,
+    ScratchCacheEntry,
     ShortCandidate,
     TimelineClip,
     TimelineRevision,
@@ -92,7 +112,7 @@ from app.timeline.edl import apply_timeline_edit, redo_revision, undo_revision
 router = APIRouter()
 
 
-_SUPPORTED_MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".wav", ".flac", ".m4a", ".mp3"}
+_SUPPORTED_MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".m4v", ".qt", ".webm", ".wav", ".flac", ".m4a", ".mp3"}
 
 
 def _asset_to_dto(session: Session, a: MediaAsset) -> MediaAssetResponse:
@@ -104,6 +124,12 @@ def _asset_to_dto(session: Session, a: MediaAsset) -> MediaAssetResponse:
         source_path=a.source_path,
         sha256_head=a.sha256_head,
         container_format=a.container_format,
+        video_codec=getattr(a, "video_codec", "h264"),
+        pix_fmt=getattr(a, "pix_fmt", "yuv420p"),
+        color_transfer=getattr(a, "color_transfer", "bt709"),
+        rotation_deg=getattr(a, "rotation_deg", 0),
+        is_hdr=bool(getattr(a, "is_hdr", False)),
+        is_vfr=bool(getattr(a, "is_vfr", False)),
         width=a.width,
         height=a.height,
         fps=a.fps,
@@ -447,12 +473,17 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
         primary_asset = next((a for a in video_assets if a.role in ("main", "screen")), video_assets[0])
         primary_source_path = primary_asset.source_path
         primary_duration_ms = primary_asset.duration_ms if primary_asset.duration_ms > 0 else 30_000
-        video_asset_specs = [(a.id, a.source_path, a.duration_ms) for a in video_assets]
+        video_asset_specs = [
+            (a.id, a.source_path, a.duration_ms, bool(getattr(a, "is_hdr", False))) for a in video_assets
+        ]
         total_duration_ms = (
-            sum(max(d, 1000) for _, _, d in video_asset_specs)
+            sum(max(d, 1000) for _, _, d, _ in video_asset_specs)
             if archetype_val == "gym-workout"
             else primary_duration_ms
         )
+        whisper_override = None if payload.whisper_model == "auto" else payload.whisper_model
+        scratch_root = request.app.state.settings.scratch_dir
+        media_runner = request.app.state.media_runner
 
     job = queue.create_job(project_id, "direct")
 
@@ -465,7 +496,39 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
                 primary_source_path,
                 language_hint=payload.language_hint,
                 tech_glossary=payload.tech_glossary,
+                model_override=whisper_override,
             )
+            # Multi-clip STT: transcribe additional non-gym clips up to 4 and offset timestamps
+            if archetype_val != "gym-workout" and len(video_asset_specs) > 1:
+                from app.stt.provider import SilenceInterval, STTResult, TranscribedWord
+
+                all_words = list(stt_res.words)
+                all_sils = list(stt_res.silences)
+                offset_ms = max(0, primary_duration_ms)
+                for _aid, spath, sdur, _shdr in video_asset_specs[1:4]:
+                    if spath == primary_source_path:
+                        continue
+                    extra_stt = await stt_provider.transcribe(
+                        spath,
+                        language_hint=payload.language_hint,
+                        tech_glossary=payload.tech_glossary,
+                        model_override=whisper_override,
+                    )
+                    for w in extra_stt.words:
+                        all_words.append(
+                            TranscribedWord(
+                                text=w.text,
+                                start_ms=w.start_ms + offset_ms,
+                                end_ms=w.end_ms + offset_ms,
+                                language=w.language,
+                                confidence=w.confidence,
+                                is_filler=w.is_filler,
+                            )
+                        )
+                    for s in extra_stt.silences:
+                        all_sils.append(SilenceInterval(start_ms=s.start_ms + offset_ms, end_ms=s.end_ms + offset_ms))
+                    offset_ms += max(1000, sdur)
+                stt_res = STTResult(language=stt_res.language, words=all_words, silences=all_sils)
             await queue.record_stage(
                 job.id,
                 stage_name="stt_bilingual",
@@ -480,7 +543,7 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
         async with vram.stage("vision_roi", estimated_vram_gb=1.0, unload_cb=vision_analyzer.unload):
             vision_by_asset_id: dict[str, Any] = {}
             if archetype_val == "gym-workout":
-                for aid, spath, _dur in video_asset_specs:
+                for aid, spath, _dur, _shdr in video_asset_specs:
                     vision_by_asset_id[aid] = await vision_analyzer.analyze(spath, archetype=archetype_val)
                 vision_res = vision_by_asset_id[primary_asset.id]
                 total_sets = sum(len(v.active_sets) for v in vision_by_asset_id.values())
@@ -513,12 +576,30 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
             total_sets = sum(len(v.active_sets) for v in vision_by_asset_id.values())
             transcript_text = f"[gym-workout: {total_sets} active lifting sets across {len(video_asset_specs)} clips]"
         async with vram.stage("ollama_director", estimated_vram_gb=5.8, unload_cb=llm_provider.unload):
-            plan = await llm_provider.plan_edit(
-                archetype=archetype_val,
-                transcript_text=transcript_text,
-                duration_ms=total_duration_ms,
-                language=stt_res.language,
-            )
+            scratch_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=scratch_root, prefix="videon_dir_kf_") as kf_tmp:
+                kf_paths: list[Path] = []
+                if media_runner.capabilities().ffmpeg_available:
+                    sample_pcts = (0.15, 0.40, 0.65, 0.85)
+                    primary_hdr = bool(getattr(primary_asset, "is_hdr", False))
+                    for idx, pct in enumerate(sample_pcts):
+                        ts_s = max(0.2, (primary_duration_ms / 1000.0) * pct)
+                        kf_file = await extract_video_frame_for_thumbnail(
+                            Path(primary_source_path),
+                            Path(kf_tmp) / f"kf_{idx}.jpg",
+                            media_runner,
+                            timestamp_sec=ts_s,
+                            is_hdr=primary_hdr,
+                        )
+                        if kf_file is not None:
+                            kf_paths.append(kf_file)
+                plan = await llm_provider.plan_edit(
+                    archetype=archetype_val,
+                    transcript_text=transcript_text,
+                    duration_ms=total_duration_ms,
+                    language=stt_res.language,
+                    keyframe_paths=kf_paths or None,
+                )
             await queue.record_stage(
                 job.id,
                 stage_name="ollama_director",
@@ -565,8 +646,9 @@ async def get_timeline(project_id: str, request: Request) -> dict[str, Any]:
         if not proj.active_revision_id:
             return {"revision": None, "clips": [], "cuts": [], "words": [], "overlays": [], "cues": []}
         rev = session.get(TimelineRevision, proj.active_revision_id)
-        clips = list(
-            session.exec(select(TimelineClip).where(TimelineClip.revision_id == proj.active_revision_id)).all()
+        clips = sorted(
+            session.exec(select(TimelineClip).where(TimelineClip.revision_id == proj.active_revision_id)).all(),
+            key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
         )
         cuts = list(session.exec(select(CutDecision).where(CutDecision.revision_id == proj.active_revision_id)).all())
         overlays = list(
@@ -630,6 +712,35 @@ async def list_shorts(project_id: str, request: Request) -> list[dict[str, Any]]
         return [r.model_dump() for r in rows]
 
 
+@router.post("/api/projects/{project_id}/shorts", status_code=201, tags=["shorts"])
+async def create_short(project_id: str, payload: ShortCreateRequest, request: Request) -> dict[str, Any]:
+    if payload.end_ms <= payload.start_ms:
+        raise HTTPException(status_code=400, detail="end_ms must be greater than start_ms")
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        kfs = (
+            json.dumps([{"time_ms": payload.start_ms, "cx": 0.5, "cy": 0.45, "asset_id": payload.media_asset_id}])
+            if payload.media_asset_id
+            else "[]"
+        )
+        short = ShortCandidate(
+            project_id=project_id,
+            title=payload.title.strip(),
+            hook_score=0.90,
+            start_ms=payload.start_ms,
+            end_ms=payload.end_ms,
+            layout_mode=payload.layout_mode,
+            crop_keyframes_json=kfs,
+            approved=True,
+        )
+        session.add(short)
+        session.commit()
+        session.refresh(short)
+        return short.model_dump()
+
+
 @router.patch("/api/shorts/{short_id}", tags=["shorts"])
 async def update_short(short_id: str, payload: ShortUpdateRequest, request: Request) -> dict[str, Any]:
     with Session(request.app.state.engine) as session:
@@ -640,10 +751,29 @@ async def update_short(short_id: str, payload: ShortUpdateRequest, request: Requ
             short.approved = payload.approved
         if payload.layout_mode is not None:
             short.layout_mode = payload.layout_mode
+        if payload.title is not None:
+            short.title = payload.title.strip()
+        new_start = payload.start_ms if payload.start_ms is not None else short.start_ms
+        new_end = payload.end_ms if payload.end_ms is not None else short.end_ms
+        if new_end <= new_start:
+            raise HTTPException(status_code=400, detail="end_ms must be greater than start_ms")
+        short.start_ms = new_start
+        short.end_ms = new_end
         session.add(short)
         session.commit()
         session.refresh(short)
         return short.model_dump()
+
+
+@router.delete("/api/shorts/{short_id}", tags=["shorts"])
+async def delete_short(short_id: str, request: Request) -> dict[str, Any]:
+    with Session(request.app.state.engine) as session:
+        short = session.get(ShortCandidate, short_id)
+        if not short:
+            raise HTTPException(status_code=404, detail="Short candidate not found")
+        session.delete(short)
+        session.commit()
+        return {"deleted": True, "short_id": short_id}
 
 
 @router.patch("/api/projects/{project_id}/postprod", response_model=ProjectResponse, tags=["postprod"])
@@ -762,12 +892,15 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
         await run_frame_interpolation_stage(vram, source_fps=primary_asset.fps, enabled=post_cfg.interpolate_60fps)
         await run_webcam_matting_stage(vram, mode=post_cfg.webcam_matting)
         if post_cfg.adr_dub_language != "off":
-            await synthesize_adr_voiceover_stage(
-                vram,
-                language=post_cfg.adr_dub_language,
-                text=" ".join(c.text for c in cues[:3]),
-                out_wav_path=delivery_dir / f"adr_{post_cfg.adr_dub_language}.wav",
-            )
+            import importlib.util as _imp_util
+
+            if _imp_util.find_spec("kokoro") is not None:
+                await synthesize_adr_voiceover_stage(
+                    vram,
+                    language=post_cfg.adr_dub_language,
+                    text=" ".join(c.text for c in cues[:3]),
+                    out_wav_path=delivery_dir / f"adr_{post_cfg.adr_dub_language}.wav",
+                )
 
         # Render graphics, LUTs, subtitles, thumbnails
         canvas_w, canvas_h = (2560, 1440) if payload.preset == "1440p60" else (1920, 1080)
@@ -826,6 +959,11 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             denoise_enabled=post_cfg.denoise_enabled,
             lufs_target=post_cfg.lufs_target,
             game_ducking_db=post_cfg.game_ducking_db,
+            bgm_volume_db=post_cfg.bgm_volume_db,
+        )
+        ordered_clips = sorted(
+            [c for c in clips if c.source_out_ms > c.source_in_ms],
+            key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
         )
         clip_specs = tuple(
             ClipSegmentSpec(
@@ -834,6 +972,8 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 zoom_scale=c.zoom_scale,
                 zoom_center_x=c.zoom_center_x,
                 zoom_center_y=c.zoom_center_y,
+                speed=float(getattr(c, "speed", 1.0)),
+                transition_type=str(getattr(c, "transition_type", "cut")),
                 crossfade_ms=c.crossfade_ms,
                 source_path=Path(assets_by_id[c.media_asset_id].source_path)
                 if c.media_asset_id in assets_by_id
@@ -846,32 +986,54 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 else primary_asset.height,
                 has_audio=asset_has_audio.get(c.media_asset_id, has_audio),
                 audio_track_count=asset_audio_track_counts.get(c.media_asset_id, audio_track_count),
+                is_hdr=bool(getattr(assets_by_id[c.media_asset_id], "is_hdr", False))
+                if c.media_asset_id in assets_by_id
+                else bool(getattr(primary_asset, "is_hdr", False)),
             )
-            for c in clips
-            if c.source_out_ms > c.source_in_ms
+            for c in ordered_clips
         )
         bgm_path = Path(bgm_asset.source_path) if bgm_asset is not None else None
         has_narration = len(cues) > 0
-        master_args = FFmpegFiltergraphBuilder.build_master_command(
-            RenderSpec(
-                input_path=Path(primary_asset.source_path),
-                output_path=master_out,
-                archetype=proj.archetype,
-                preset=payload.preset,
-                burn_ass_path=burn_ass,
-                lut_path=lut_path,
-                color=color_cfg,
-                audio=audio_cfg,
-                source_width=primary_asset.width,
-                source_height=primary_asset.height,
-                has_audio=has_audio,
-                audio_track_count=audio_track_count,
-                clips=clip_specs,
-                overlay_pngs=tuple(overlay_png_specs),
-                bgm_path=bgm_path,
-                has_narration=has_narration,
-            ),
-            caps,
+        render_spec = RenderSpec(
+            input_path=Path(primary_asset.source_path),
+            output_path=master_out,
+            archetype=proj.archetype,
+            preset=payload.preset,
+            video_codec=payload.video_codec,
+            burn_ass_path=burn_ass,
+            lut_path=lut_path,
+            color=color_cfg,
+            audio=audio_cfg,
+            source_width=primary_asset.width,
+            source_height=primary_asset.height,
+            has_audio=has_audio,
+            audio_track_count=audio_track_count,
+            is_hdr=bool(getattr(primary_asset, "is_hdr", False)),
+            clips=clip_specs,
+            overlay_pngs=tuple(overlay_png_specs),
+            bgm_path=bgm_path,
+            has_narration=has_narration,
+            intro_outro_fade_sec=post_cfg.intro_outro_fade_sec,
+            stabilize_video=post_cfg.stabilize_video,
+        )
+        has_transitions = any(cs.transition_type in ("crossfade", "fadeblack") for cs in clip_specs[1:])
+        has_speed_or_stab = (
+            any(abs(cs.speed - 1.0) >= 0.01 for cs in clip_specs)
+            or post_cfg.stabilize_video != "off"
+            or post_cfg.intro_outro_fade_sec > 0.01
+        )
+        use_segmented = (
+            len(clip_specs) > 4
+            or has_transitions
+            or (len(clip_specs) >= 1 and has_speed_or_stab)
+            or (
+                len(clip_specs) > 1
+                and any(
+                    assets_by_id[c.media_asset_id].duration_ms > 180_000
+                    for c in clips
+                    if c.media_asset_id in assets_by_id
+                )
+            )
         )
         async with vram.stage("ffmpeg_master_render", estimated_vram_gb=1.5):
             if queue.is_cancelled(job.id):
@@ -889,7 +1051,91 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 progress_pct=30.0,
                 vram_used_gb=1.5 if caps.h264_nvenc else 0.0,
             )
-            await _exec_ffmpeg(master_args)
+            if use_segmented:
+                settings.scratch_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=settings.scratch_dir, prefix="videon_seg_") as seg_tmp:
+                    seg_dir = Path(seg_tmp)
+                    seg_paths: list[Path] = []
+                    seg_meta: list[tuple[Path, float, str, int]] = []
+                    any_seg_audio = any(cs.has_audio for cs in clip_specs)
+                    total_segs = len(clip_specs)
+                    for seg_idx, cs in enumerate(clip_specs):
+                        if queue.is_cancelled(job.id):
+                            raise JobCancelledError()
+                        seg_file = seg_dir / f"seg_{seg_idx:04d}.mp4"
+                        seg_cmd = FFmpegFiltergraphBuilder.build_clip_segment_command(
+                            cs,
+                            render_spec,
+                            seg_file,
+                            caps,
+                            force_audio_track=any_seg_audio,
+                        )
+                        await _exec_ffmpeg(seg_cmd)
+                        if not seg_file.exists():
+                            seg_file.write_bytes(b"")
+                        seg_paths.append(seg_file)
+                        eff_dur_s = max(0.1, ((cs.source_out_ms - cs.source_in_ms) / 1000.0) / max(0.25, cs.speed))
+                        seg_meta.append((seg_file, eff_dur_s, cs.transition_type, cs.crossfade_ms))
+                        seg_pct = 30.0 + ((seg_idx + 1) / max(1, total_segs)) * 20.0
+                        await queue.start_stage(
+                            job.id,
+                            stage_name=f"ffmpeg_segment_{seg_idx + 1}_of_{total_segs}",
+                            progress_pct=round(seg_pct, 1),
+                            vram_used_gb=1.5 if caps.h264_nvenc else 0.0,
+                        )
+                    concat_txt = seg_dir / "concat.txt"
+                    concat_lines = [
+                        f"file '{sp.as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+                        for sp in seg_paths
+                    ]
+                    concat_txt.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+
+                    trf_path: Path | None = None
+                    final_spec = render_spec
+                    if post_cfg.stabilize_video != "off" and caps.has_vidstab:
+                        stab_src = seg_paths[0]
+                        if len(seg_paths) > 1:
+                            stab_src = seg_dir / "pre_stab.mp4"
+                            await _exec_ffmpeg(
+                                [
+                                    "-f",
+                                    "concat",
+                                    "-safe",
+                                    "0",
+                                    "-i",
+                                    str(concat_txt),
+                                    "-dn",
+                                    "-sn",
+                                    "-c",
+                                    "copy",
+                                    str(stab_src),
+                                ]
+                            )
+                        trf_path = seg_dir / "transforms.trf"
+                        shakiness = 7 if post_cfg.stabilize_video == "strong" else 4
+                        await _exec_ffmpeg(
+                            FFmpegFiltergraphBuilder.build_vidstab_detect_command(
+                                stab_src, trf_path, shakiness=shakiness
+                            )
+                        )
+                        final_spec = RenderSpec(
+                            **{
+                                **render_spec.__dict__,
+                                "vidstab_trf_path": trf_path,
+                            }
+                        )
+
+                    finalize_cmd = FFmpegFiltergraphBuilder.build_concat_finalize_command(
+                        concat_txt,
+                        final_spec,
+                        caps,
+                        has_segment_audio=any_seg_audio,
+                        segment_inputs=seg_meta,
+                    )
+                    await _exec_ffmpeg(finalize_cmd)
+            else:
+                master_args = FFmpegFiltergraphBuilder.build_master_command(render_spec, caps)
+                await _exec_ffmpeg(master_args)
             if not master_out.exists():
                 master_out.write_bytes(b"")
             await queue.record_stage(
@@ -897,7 +1143,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 stage_name="ffmpeg_master_render",
                 progress_pct=55.0,
                 vram_used_gb=1.5 if caps.h264_nvenc else 0.0,
-                output={"master": master_out.name},
+                output={"master": master_out.name, "segmented": use_segmented},
             )
 
         # Shorts 9:16 60fps
@@ -976,20 +1222,30 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 output={"shorts_count": len(shorts)},
             )
 
-        # Thumbnail PNG (extracted from real video frame when FFmpeg available)
+        # Thumbnail PNG (upgraded to dynamic style engine over real upright video frame)
         backdrop_jpg = await extract_video_frame_for_thumbnail(
             Path(primary_asset.source_path),
             delivery_dir / "thumbnails" / "_frame.jpg",
             runner,
             timestamp_sec=max(0.2, (primary_asset.duration_ms / 1000.0) * 0.25),
+            is_hdr=bool(getattr(primary_asset, "is_hdr", False)),
         )
-        generate_thumbnail_png(
-            out_path=delivery_dir / "thumbnails" / "thumb_primary.png",
-            title=proj.name,
-            archetype=proj.archetype,
-            backdrop_image_path=backdrop_jpg,
-            preset_label="1440p 60fps" if payload.preset == "1440p60" else "1080p 60fps",
+        base_img_obj = None
+        if backdrop_jpg is not None and backdrop_jpg.exists():
+            from PIL import Image as _PILImage
+
+            with _PILImage.open(backdrop_jpg) as _raw_b:
+                base_img_obj = _raw_b.convert("RGB")
+        rendered_primary = composite_social_thumbnail(
+            base_img_obj,
+            headline=proj.name,
+            badge=f"VIDEON // {proj.archetype.upper()}",
+            subheadline=f"{'1440p 60fps' if payload.preset == '1440p60' else '1080p 60fps'} Master · Local AI Studio",
+            platform="youtube",
+            style=DEFAULT_STYLE_BY_ARCHETYPE.get(proj.archetype, "youtube_bold_impact"),
+            theme_id=DEFAULT_THEME_BY_ARCHETYPE.get(proj.archetype, "cinema_amber"),
         )
+        save_thumbnail_image(rendered_primary, delivery_dir / "thumbnails" / "thumb_primary.png", fmt="png")
         if backdrop_jpg and backdrop_jpg.exists():
             backdrop_jpg.unlink()
 
@@ -1131,6 +1387,96 @@ async def list_thumbnail_backends() -> ThumbnailBackendsResponse:
     return ThumbnailBackendsResponse(backends=[ThumbnailBackendInfo(**item) for item in raw.values()])
 
 
+@router.get("/api/thumbnails/presets", response_model=ThumbnailPresetsResponse, tags=["export"])
+async def list_thumbnail_presets() -> ThumbnailPresetsResponse:
+    return ThumbnailPresetsResponse.model_validate(build_thumbnail_presets_payload())
+
+
+@router.get(
+    "/api/projects/{project_id}/thumbnail/candidates",
+    response_model=ThumbnailCandidatesResponse,
+    tags=["export"],
+)
+async def get_thumbnail_candidates(project_id: str, request: Request) -> ThumbnailCandidatesResponse:
+    settings = request.app.state.settings
+    runner = request.app.state.media_runner
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        video_assets = [a for a in assets if a.role != "bgm"]
+        primary_asset = next(
+            (a for a in video_assets if a.role in ("main", "screen")), video_assets[0] if video_assets else None
+        )
+        if primary_asset is None or not Path(primary_asset.source_path).is_file():
+            return ThumbnailCandidatesResponse(project_id=project_id, candidates=[])
+        src_path = Path(primary_asset.source_path)
+        dur_ms = max(1000, primary_asset.duration_ms)
+        is_hdr = bool(getattr(primary_asset, "is_hdr", False))
+
+    cand_dir = (settings.scratch_dir / "thumb_candidates" / project_id).resolve()
+    candidates = await extract_smart_keyframes(
+        source_path=src_path,
+        duration_ms=dur_ms,
+        out_dir=cand_dir,
+        runner=runner,
+        is_hdr=is_hdr,
+    )
+    items = [
+        ThumbnailCandidateItem(
+            id=c.id,
+            filename=c.filename,
+            frame_pct=c.frame_pct,
+            timestamp_sec=c.timestamp_sec,
+            sharpness_score=c.sharpness_score,
+            exposure_score=c.exposure_score,
+            combined_score=c.combined_score,
+            label=c.label,
+            preview_url=f"/api/projects/{project_id}/thumbnail/candidates/{c.filename}",
+        )
+        for c in candidates
+    ]
+    return ThumbnailCandidatesResponse(project_id=project_id, candidates=items)
+
+
+@router.get("/api/projects/{project_id}/thumbnail/candidates/{filename}", tags=["export"])
+async def serve_thumbnail_candidate(project_id: str, filename: str, request: Request) -> FileResponse:
+    settings = request.app.state.settings
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=403, detail="Invalid candidate filename")
+    cand_dir = (settings.scratch_dir / "thumb_candidates" / project_id).resolve()
+    target = (cand_dir / filename).resolve()
+    if not target.is_relative_to(cand_dir) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Thumbnail candidate not found")
+    return FileResponse(path=target, media_type="image/jpeg")
+
+
+def _update_manifest_entries(delivery_dir: Path, updated_files: list[Path]) -> None:
+    manifest_path = delivery_dir / "manifest.sha256.json"
+    manifest_data: dict[str, Any] = {"artifacts": {}}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("artifacts"), dict):
+                manifest_data = loaded
+        except Exception:  # noqa: BLE001
+            pass
+    for fp in updated_files:
+        if not fp.is_file():
+            continue
+        h = hashlib.sha256()
+        with fp.open("rb") as f:
+            while chunk := f.read(65536):
+                h.update(chunk)
+        rel = fp.relative_to(delivery_dir).as_posix()
+        manifest_data["artifacts"][rel] = {
+            "sha256": h.hexdigest(),
+            "size_bytes": fp.stat().st_size,
+        }
+    manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+
+
 @router.post(
     "/api/projects/{project_id}/thumbnail/regenerate",
     response_model=ThumbnailRegenerateResponse,
@@ -1161,11 +1507,11 @@ async def regenerate_thumbnail(
 
     thumbs_dir = delivery_dir / "thumbnails"
     thumbs_dir.mkdir(parents=True, exist_ok=True)
-    out_png = thumbs_dir / "thumb_primary.png"
 
     # Prefer rendered master for frame extraction if it exists, else primary source video
     frame_source: Path | None = None
     frame_dur_sec = 4.0
+    frame_is_hdr = False
     for candidate_name in ("longform_1440p60.mp4", "longform_1080p60.mp4"):
         cand = delivery_dir / candidate_name
         if cand.is_file() and cand.stat().st_size > 1000:
@@ -1176,80 +1522,325 @@ async def regenerate_thumbnail(
         if src_p.is_file():
             frame_source = src_p
             frame_dur_sec = max(1.0, primary_asset.duration_ms / 1000.0)
+            frame_is_hdr = bool(getattr(primary_asset, "is_hdr", False))
     elif primary_asset is not None and primary_asset.duration_ms > 0:
         frame_dur_sec = max(1.0, primary_asset.duration_ms / 1000.0)
 
     backdrop_jpg: Path | None = None
+    secondary_jpg: Path | None = None
     if frame_source is not None:
         backdrop_jpg = await extract_video_frame_for_thumbnail(
             frame_source,
             thumbs_dir / "_frame.jpg",
             runner,
             timestamp_sec=max(0.1, frame_dur_sec * payload.frame_pct),
+            is_hdr=frame_is_hdr,
         )
+        if payload.secondary_frame_pct is not None:
+            secondary_jpg = await extract_video_frame_for_thumbnail(
+                frame_source,
+                thumbs_dir / "_frame_b.jpg",
+                runner,
+                timestamp_sec=max(0.1, frame_dur_sec * payload.secondary_frame_pct),
+                is_hdr=frame_is_hdr,
+            )
 
+    requested_platforms: list[ThumbnailPlatformId] = (
+        list(dict.fromkeys(payload.platforms)) if payload.platforms else [payload.platform]
+    )
     transcript_snippet = " ".join(c.text for c in cues[:8])
     preset_label = "1440p 60fps" if proj.target_resolution == "1440p60" else "1080p 60fps"
+    ext = payload.format
+
+    generated_items: list[ThumbnailVariantItem] = []
+    files_to_hash: list[Path] = []
+    primary_res = None
     try:
-        gen_res = await regenerate_project_thumbnail(
-            vram=vram,
-            llm_provider=llm_provider,
-            settings=settings,
-            archetype=proj.archetype,
-            project_name=proj.name,
-            preset_label=preset_label,
-            transcript_text=transcript_snippet,
-            out_path=out_png,
-            backend=payload.backend,
-            user_prompt=payload.prompt,
-            user_headline=payload.headline,
-            user_badge=payload.badge,
-            theme_id=payload.theme,
-            frame_pct=payload.frame_pct,
-            overlay_text=payload.overlay_text,
-            use_ai_prompt=payload.use_ai_prompt,
-            backdrop_image_path=backdrop_jpg,
-        )
+        for plat_id in requested_platforms:
+            concrete_style = resolve_concrete_style(payload.style, platform=plat_id, archetype=proj.archetype)
+            out_file = thumbs_dir / f"thumb_{plat_id}_{concrete_style}.{ext}"
+            gen_res = await regenerate_project_thumbnail(
+                vram=vram,
+                llm_provider=llm_provider,
+                settings=settings,
+                archetype=proj.archetype,
+                project_name=proj.name,
+                preset_label=preset_label,
+                transcript_text=transcript_snippet,
+                out_path=out_file,
+                platform=plat_id,
+                style=concrete_style,
+                output_format=payload.format,
+                backend=payload.backend,
+                user_prompt=payload.prompt,
+                user_headline=payload.headline,
+                user_subheadline=payload.subheadline,
+                user_badge=payload.badge,
+                brand_handle=payload.brand_handle,
+                theme_id=payload.theme,
+                frame_pct=payload.frame_pct,
+                enhance_frame=payload.enhance_frame,
+                overlay_text=payload.overlay_text,
+                use_ai_prompt=payload.use_ai_prompt,
+                backdrop_image_path=backdrop_jpg,
+                secondary_image_path=secondary_jpg,
+            )
+            rel = f"thumbnails/{out_file.name}"
+            generated_items.append(
+                ThumbnailVariantItem(
+                    platform=gen_res.platform,
+                    style_used=gen_res.style_used,
+                    format=gen_res.format,
+                    relpath=rel,
+                    url=f"/api/projects/{project_id}/exports/{rel}",
+                    width=gen_res.width,
+                    height=gen_res.height,
+                    size_bytes=gen_res.size_bytes,
+                    headline=gen_res.headline,
+                    subheadline=gen_res.subheadline,
+                    badge=gen_res.badge,
+                )
+            )
+            files_to_hash.append(out_file)
+            if primary_res is None or plat_id == "youtube":
+                primary_res = gen_res
+                # Keep thumb_primary.png refreshed for backward compatibility on YouTube or single renders
+                if plat_id == "youtube" or len(requested_platforms) == 1:
+                    compat_png = thumbs_dir / "thumb_primary.png"
+                    if out_file != compat_png:
+                        from PIL import Image as _PILImage
+
+                        with _PILImage.open(out_file) as _saved_im:
+                            save_thumbnail_image(_saved_im, compat_png, fmt="png")
+                        files_to_hash.append(compat_png)
     finally:
-        if backdrop_jpg is not None and backdrop_jpg.exists():
-            backdrop_jpg.unlink()
+        for tmp_f in (backdrop_jpg, secondary_jpg):
+            if tmp_f is not None and tmp_f.exists():
+                tmp_f.unlink()
 
-    # Non-destructively update thumbnails/thumb_primary.png checksum in manifest.sha256.json
-    manifest_path = delivery_dir / "manifest.sha256.json"
-    manifest_data: dict[str, Any] = {"artifacts": {}}
-    if manifest_path.is_file():
-        try:
-            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("artifacts"), dict):
-                manifest_data = loaded
-        except Exception:  # noqa: BLE001
-            pass
-    h = hashlib.sha256()
-    with out_png.open("rb") as f:
-        while chunk := f.read(65536):
-            h.update(chunk)
-    manifest_data["artifacts"]["thumbnails/thumb_primary.png"] = {
-        "sha256": h.hexdigest(),
-        "size_bytes": out_png.stat().st_size,
-    }
-    manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
-
-    rel = "thumbnails/thumb_primary.png"
-    url = f"/api/projects/{project_id}/exports/{rel}"
+    _update_manifest_entries(delivery_dir, files_to_hash)
+    assert primary_res is not None
+    primary_item = next(
+        (it for it in generated_items if it.platform == primary_res.platform),
+        generated_items[0],
+    )
     return ThumbnailRegenerateResponse(
         project_id=project_id,
-        relpath=rel,
-        url=url,
+        relpath=primary_item.relpath,
+        url=primary_item.url,
         delivery_dir=str(delivery_dir),
-        backend_requested=gen_res.backend_requested,
-        backend_used=gen_res.backend_used,
-        fallback_reason=gen_res.fallback_reason,
-        headline=gen_res.headline,
-        badge=gen_res.badge,
-        prompt_used=gen_res.prompt_used,
-        width=gen_res.width,
-        height=gen_res.height,
+        platform=primary_res.platform,
+        style_used=primary_res.style_used,
+        format=primary_res.format,
+        size_bytes=primary_res.size_bytes,
+        backend_requested=primary_res.backend_requested,
+        backend_used=primary_res.backend_used,
+        fallback_reason=primary_res.fallback_reason,
+        headline=primary_res.headline,
+        subheadline=primary_res.subheadline,
+        badge=primary_res.badge,
+        prompt_used=primary_res.prompt_used,
+        width=primary_res.width,
+        height=primary_res.height,
+        items=generated_items,
     )
+
+
+def _unlink_scratch_if_confined(raw_path: str | None, scratch_root: Path) -> bool:
+    if not raw_path:
+        return False
+    p = Path(raw_path).resolve()
+    if p.is_relative_to(scratch_root) and p.is_file():
+        p.unlink()
+        return True
+    return False
+
+
+@router.delete("/api/projects/{project_id}", response_model=ProjectDeleteResponse, tags=["projects"])
+async def delete_project(
+    project_id: str,
+    request: Request,
+    delete_exports: bool = False,
+) -> ProjectDeleteResponse:
+    settings = request.app.state.settings
+    scratch_root = settings.scratch_dir.resolve()
+    export_root = settings.export_dir.resolve()
+
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        active_job = session.exec(
+            select(RenderJob).where(
+                RenderJob.project_id == project_id,
+                RenderJob.status.in_(["running", "queued"]),  # type: ignore[attr-defined]
+            )
+        ).first()
+        if active_job is not None:
+            raise HTTPException(status_code=409, detail="Cannot delete project while a job is running or queued")
+
+        jobs = list(session.exec(select(RenderJob).where(RenderJob.project_id == project_id)).all())
+        job_ids = [j.id for j in jobs]
+        revisions = list(session.exec(select(TimelineRevision).where(TimelineRevision.project_id == project_id)).all())
+        rev_ids = [r.id for r in revisions]
+        assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        asset_ids = [a.id for a in assets]
+
+        scratch_paths_to_remove: set[str] = set()
+        for a in assets:
+            if a.proxy_path:
+                scratch_paths_to_remove.add(a.proxy_path)
+            if a.waveform_path:
+                scratch_paths_to_remove.add(a.waveform_path)
+
+        # Strict FK deletion order (PRAGMA foreign_keys=ON)
+        for jid in job_ids:
+            for cp in session.exec(select(PipelineStageCheckpoint).where(PipelineStageCheckpoint.job_id == jid)).all():
+                session.delete(cp)
+        for j in jobs:
+            session.delete(j)
+
+        for rid in rev_ids:
+            for clip in session.exec(select(TimelineClip).where(TimelineClip.revision_id == rid)).all():
+                session.delete(clip)
+            for cut in session.exec(select(CutDecision).where(CutDecision.revision_id == rid)).all():
+                session.delete(cut)
+            for ov in session.exec(select(OverlayElement).where(OverlayElement.revision_id == rid)).all():
+                session.delete(ov)
+
+        for w in session.exec(select(TranscriptWord).where(TranscriptWord.project_id == project_id)).all():
+            session.delete(w)
+        for cue in session.exec(select(CaptionCue).where(CaptionCue.project_id == project_id)).all():
+            session.delete(cue)
+        for sh in session.exec(select(ShortCandidate).where(ShortCandidate.project_id == project_id)).all():
+            session.delete(sh)
+
+        for aid in asset_ids:
+            for astrm in session.exec(select(AudioStream).where(AudioStream.media_asset_id == aid)).all():
+                session.delete(astrm)
+            for entry in session.exec(select(ScratchCacheEntry).where(ScratchCacheEntry.media_asset_id == aid)).all():
+                scratch_paths_to_remove.add(entry.file_path)
+                session.delete(entry)
+
+        proj.active_revision_id = None
+        session.add(proj)
+        session.flush()
+
+        for rev in revisions:
+            session.delete(rev)
+        session.flush()
+        for asset in assets:
+            session.delete(asset)
+        session.flush()
+        session.delete(proj)
+        session.commit()
+
+    deleted_scratch_files = 0
+    for raw_p in scratch_paths_to_remove:
+        if _unlink_scratch_if_confined(raw_p, scratch_root):
+            deleted_scratch_files += 1
+
+    cand_dir = (scratch_root / "thumb_candidates" / project_id).resolve()
+    if cand_dir.is_relative_to(scratch_root) and cand_dir.is_dir():
+        deleted_scratch_files += sum(1 for f in cand_dir.rglob("*") if f.is_file())
+        shutil.rmtree(cand_dir)
+
+    deleted_exports_dir = False
+    if delete_exports:
+        default_dir = (export_root / project_id).resolve()
+        if default_dir != export_root and default_dir.is_relative_to(export_root) and default_dir.is_dir():
+            shutil.rmtree(default_dir)
+            deleted_exports_dir = True
+
+    return ProjectDeleteResponse(
+        project_id=project_id,
+        deleted_assets=len(asset_ids),
+        deleted_revisions=len(rev_ids),
+        deleted_jobs=len(job_ids),
+        deleted_scratch_files=deleted_scratch_files,
+        deleted_exports_dir=deleted_exports_dir,
+    )
+
+
+@router.delete(
+    "/api/projects/{project_id}/assets/{asset_id}",
+    response_model=AssetDeleteResponse,
+    tags=["ingest"],
+)
+async def delete_project_asset(project_id: str, asset_id: str, request: Request) -> AssetDeleteResponse:
+    scratch_root = request.app.state.settings.scratch_dir.resolve()
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        asset = session.get(MediaAsset, asset_id)
+        if not asset or asset.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Media asset not found")
+        active_job = session.exec(
+            select(RenderJob).where(
+                RenderJob.project_id == project_id,
+                RenderJob.status.in_(["running", "queued"]),  # type: ignore[attr-defined]
+            )
+        ).first()
+        if active_job is not None:
+            raise HTTPException(status_code=409, detail="Cannot remove asset while a job is running or queued")
+
+        scratch_paths: set[str] = set()
+        if asset.proxy_path:
+            scratch_paths.add(asset.proxy_path)
+        if asset.waveform_path:
+            scratch_paths.add(asset.waveform_path)
+
+        for clip in session.exec(select(TimelineClip).where(TimelineClip.media_asset_id == asset_id)).all():
+            session.delete(clip)
+        for word in session.exec(select(TranscriptWord).where(TranscriptWord.media_asset_id == asset_id)).all():
+            session.delete(word)
+        for astrm in session.exec(select(AudioStream).where(AudioStream.media_asset_id == asset_id)).all():
+            session.delete(astrm)
+        for entry in session.exec(select(ScratchCacheEntry).where(ScratchCacheEntry.media_asset_id == asset_id)).all():
+            scratch_paths.add(entry.file_path)
+            session.delete(entry)
+        session.flush()
+        session.delete(asset)
+        session.commit()
+
+    deleted_scratch = sum(1 for p in scratch_paths if _unlink_scratch_if_confined(p, scratch_root))
+    return AssetDeleteResponse(project_id=project_id, asset_id=asset_id, deleted_scratch_files=deleted_scratch)
+
+
+@router.delete(
+    "/api/projects/{project_id}/thumbnails/{filename}",
+    response_model=ThumbnailDeleteResponse,
+    tags=["export"],
+)
+async def delete_project_thumbnail(
+    project_id: str,
+    filename: str,
+    request: Request,
+    output_dir: str | None = None,
+) -> ThumbnailDeleteResponse:
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=403, detail="Invalid thumbnail filename")
+    settings = request.app.state.settings
+    with Session(request.app.state.engine) as session:
+        delivery_dir = _resolve_project_delivery_dir(session, settings, project_id, output_dir)
+    thumbs_dir = (delivery_dir / "thumbnails").resolve()
+    target = (thumbs_dir / filename).resolve()
+    if not target.is_relative_to(thumbs_dir) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
+    target.unlink()
+
+    manifest_path = delivery_dir / "manifest.sha256.json"
+    if manifest_path.is_file():
+        try:
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest_data, dict) and isinstance(manifest_data.get("artifacts"), dict):
+                manifest_data["artifacts"].pop(f"thumbnails/{filename}", None)
+                manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+
+    return ThumbnailDeleteResponse(project_id=project_id, filename=filename, removed=True)
 
 
 @router.get("/api/exports/directories", response_model=ExportDirectoryBrowseResponse, tags=["export"])
@@ -1322,7 +1913,7 @@ async def list_project_exports(
             "video"
             if ext in (".mp4", ".mov")
             else "image"
-            if ext in (".png", ".jpg", ".svg")
+            if ext in (".png", ".jpg", ".jpeg", ".webp", ".svg")
             else "subtitle"
             if ext in (".srt", ".vtt", ".ass")
             else "timeline"

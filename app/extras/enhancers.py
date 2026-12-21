@@ -108,15 +108,24 @@ async def extract_video_frame_for_thumbnail(
     runner: MediaRunner,
     *,
     timestamp_sec: float = 1.0,
+    is_hdr: bool = False,
 ) -> Path | None:
-    """Extract a sharp frame from `source_path` for thumbnail compositing."""
+    """Extract a sharp upright frame from `source_path` for thumbnail compositing (HDR->SDR aware)."""
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
     ts = max(0.0, timestamp_sec)
-    try:
-        await runner.run_ffmpeg(
-            ["-ss", f"{ts:.2f}", "-i", str(source_path), "-frames:v", "1", "-q:v", "2", str(out_jpg)],
-            timeout_sec=30.0,
+    caps = runner.capabilities()
+    args = ["-ss", f"{ts:.2f}", "-i", str(source_path), "-map", "0:v:0", "-dn", "-sn"]
+    if is_hdr and caps.has_hdr_tonemap:
+        args.extend(
+            [
+                "-vf",
+                "zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable:desat=0,"
+                "zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
+            ]
         )
+    args.extend(["-frames:v", "1", "-q:v", "2", str(out_jpg)])
+    try:
+        await runner.run_ffmpeg(args, timeout_sec=30.0)
     except RuntimeError:
         return None
     return out_jpg if out_jpg.exists() and out_jpg.stat().st_size > 100 else None
