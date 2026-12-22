@@ -34,7 +34,10 @@
                   "code-screen",
                   "talking-head",
                   "idea-pitch",
-                  "gym-workout"
+                  "gym-workout",
+                  "react",
+                  "music",
+                  "maintenance"
                 ],
                 "type": "string"
               },
@@ -55,11 +58,18 @@
             "type": "string"
           },
           "tech_glossary": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Tech Glossary",
-            "type": "array"
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tech Glossary"
           },
           "whisper_model": {
             "default": "auto",
@@ -494,6 +504,11 @@
             "title": "Path",
             "type": "string"
           },
+          "relpath": {
+            "default": "",
+            "title": "Relpath",
+            "type": "string"
+          },
           "root": {
             "title": "Root",
             "type": "string"
@@ -711,7 +726,10 @@
               "warm_talking_head",
               "gaming_punch",
               "crisp_screen",
-              "gym_grit"
+              "gym_grit",
+              "react_pop",
+              "stage_warm",
+              "bench_crisp"
             ],
             "title": "Lut Name",
             "type": "string"
@@ -765,7 +783,10 @@
               "code-screen",
               "talking-head",
               "idea-pitch",
-              "gym-workout"
+              "gym-workout",
+              "react",
+              "music",
+              "maintenance"
             ],
             "title": "Archetype",
             "type": "string"
@@ -964,6 +985,81 @@
           "lan_mode"
         ],
         "title": "ReadyResponse",
+        "type": "object"
+      },
+      "RecipeSummaryResponse": {
+        "properties": {
+          "audio_profile": {
+            "title": "Audio Profile",
+            "type": "string"
+          },
+          "default_denoise_enabled": {
+            "title": "Default Denoise Enabled",
+            "type": "boolean"
+          },
+          "default_glossary": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Default Glossary",
+            "type": "array"
+          },
+          "default_lut": {
+            "title": "Default Lut",
+            "type": "string"
+          },
+          "default_thumbnail_style": {
+            "title": "Default Thumbnail Style",
+            "type": "string"
+          },
+          "default_thumbnail_theme": {
+            "title": "Default Thumbnail Theme",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label_en": {
+            "title": "Label En",
+            "type": "string"
+          },
+          "label_pt": {
+            "title": "Label Pt",
+            "type": "string"
+          },
+          "multi_clip_assembly": {
+            "title": "Multi Clip Assembly",
+            "type": "boolean"
+          },
+          "shorts_layout": {
+            "title": "Shorts Layout",
+            "type": "string"
+          },
+          "skip_real_esrgan": {
+            "title": "Skip Real Esrgan",
+            "type": "boolean"
+          },
+          "supports_dual_cam_pip": {
+            "title": "Supports Dual Cam Pip",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "label_en",
+          "label_pt",
+          "audio_profile",
+          "default_lut",
+          "default_thumbnail_theme",
+          "default_thumbnail_style",
+          "shorts_layout",
+          "multi_clip_assembly",
+          "supports_dual_cam_pip",
+          "default_denoise_enabled",
+          "skip_real_esrgan"
+        ],
+        "title": "RecipeSummaryResponse",
         "type": "object"
       },
       "ShortCreateRequest": {
@@ -1529,7 +1625,10 @@
                   "neon_gaming",
                   "code_terminal",
                   "warm_studio",
-                  "gym_grit"
+                  "gym_grit",
+                  "react_pop",
+                  "stage_warm",
+                  "bench_crisp"
                 ],
                 "type": "string"
               },
@@ -1957,7 +2056,7 @@
           "speed": {
             "anyOf": [
               {
-                "maximum": 2.0,
+                "maximum": 4.0,
                 "minimum": 0.5,
                 "type": "number"
               },
@@ -3607,6 +3706,31 @@
         "summary": "Timeline Undo",
         "tags": [
           "timeline"
+        ]
+      }
+    },
+    "/api/recipes": {
+      "get": {
+        "operationId": "get_recipes_api_recipes_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RecipeSummaryResponse"
+                  },
+                  "title": "Response Get Recipes Api Recipes Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Recipes",
+        "tags": [
+          "recipes"
         ]
       }
     },

@@ -16,7 +16,7 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from sqlmodel import Session, select
 
-from app.audio.mastering import AudioMasteringConfig, build_gym_sfx_bed_filter, build_voice_master_filter
+from app.audio.mastering import AudioMasteringConfig, build_master_audio_filter
 from app.color.grading import ColorGradeConfig, ensure_cube_lut_file
 from app.core.security import (
     build_pairing_qr_svg,
@@ -74,6 +74,7 @@ from app.models.dto import (
     ProjectCreateRequest,
     ProjectDeleteResponse,
     ProjectResponse,
+    RecipeSummaryResponse,
     ShortCreateRequest,
     ShortUpdateRequest,
     SyncRequest,
@@ -106,6 +107,7 @@ from app.models.schema import (
     TranscriptWord,
 )
 from app.recipes.director import build_archetype_rough_cut, build_subtitle_files
+from app.recipes.registry import build_default_postprod_dict, get_recipe_spec, list_recipe_summaries
 from app.render.compiler import ClipSegmentSpec, FFmpegFiltergraphBuilder, RenderSpec
 from app.timeline.edl import apply_timeline_edit, redo_revision, undo_revision
 
@@ -154,14 +156,7 @@ def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 65536) 
 
 
 def _default_postprod_json(archetype: str) -> str:
-    if archetype == "gym-workout":
-        return PostProdUpdateRequest(
-            lut_name="gym_grit",
-            contrast=1.08,
-            saturation=1.06,
-            game_ducking_db=-12.0,
-        ).model_dump_json()
-    return "{}"
+    return PostProdUpdateRequest(**build_default_postprod_dict(archetype)).model_dump_json()
 
 
 def _project_to_dto(p: Project) -> ProjectResponse:
@@ -228,8 +223,13 @@ async def pairing_complete(payload: PairingCompleteRequest, request: Request) ->
 
 
 # ---------------------------------------------------------------------------
-# Projects, Media Scan, Sync & Proxies
+# Recipes, Projects, Media Scan, Sync & Proxies
 # ---------------------------------------------------------------------------
+
+
+@router.get("/api/recipes", response_model=list[RecipeSummaryResponse], tags=["recipes"])
+async def get_recipes() -> list[RecipeSummaryResponse]:
+    return [RecipeSummaryResponse(**item) for item in list_recipe_summaries()]
 
 
 @router.get("/api/projects", response_model=list[ProjectResponse], tags=["projects"])
@@ -264,6 +264,41 @@ async def get_project(project_id: str, request: Request) -> ProjectResponse:
         return _project_to_dto(proj)
 
 
+def _walk_media_root(root: Path, resolved_root: Path, *, max_depth: int = 3) -> list[MediaBrowseFile]:
+    files: list[MediaBrowseFile] = []
+    stack: list[tuple[Path, int]] = [(resolved_root, 0)]
+    while stack:
+        current, depth = stack.pop()
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir() and depth < max_depth:
+                stack.append((entry, depth + 1))
+                continue
+            if entry.is_file() and entry.suffix.lower() in _SUPPORTED_MEDIA_EXTS:
+                try:
+                    safe_path = resolve_allowlisted_media_path(entry, [root])
+                except (PermissionError, FileNotFoundError):
+                    continue
+                rel = safe_path.relative_to(resolved_root).as_posix()
+                files.append(
+                    MediaBrowseFile(
+                        name=safe_path.name,
+                        path=str(safe_path),
+                        relpath=rel,
+                        size_bytes=safe_path.stat().st_size,
+                        ext=safe_path.suffix.lstrip(".").lower(),
+                        root=str(root),
+                    )
+                )
+    files.sort(key=lambda f: f.relpath.lower())
+    return files
+
+
 @router.get("/api/media/browse", response_model=MediaBrowseResponse, tags=["ingest"])
 async def browse_allowlisted_media(request: Request, root_index: int | None = None) -> MediaBrowseResponse:
     roots = request.app.state.settings.media_roots
@@ -273,21 +308,7 @@ async def browse_allowlisted_media(request: Request, root_index: int | None = No
         resolved_root = root.resolve()
         if not resolved_root.exists() or not resolved_root.is_dir():
             continue
-        for entry in sorted(resolved_root.iterdir()):
-            if entry.is_file() and entry.suffix.lower() in _SUPPORTED_MEDIA_EXTS:
-                try:
-                    safe_path = resolve_allowlisted_media_path(entry, roots)
-                except (PermissionError, FileNotFoundError):
-                    continue
-                files.append(
-                    MediaBrowseFile(
-                        name=safe_path.name,
-                        path=str(safe_path),
-                        size_bytes=safe_path.stat().st_size,
-                        ext=safe_path.suffix.lstrip(".").lower(),
-                        root=str(root),
-                    )
-                )
+        files.extend(_walk_media_root(root, resolved_root, max_depth=3))
     return MediaBrowseResponse(roots=[str(r) for r in roots], files=files)
 
 
@@ -460,25 +481,31 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found")
         if payload.archetype:
+            prev_default = _default_postprod_json(proj.archetype)
             proj.archetype = payload.archetype
-            if payload.archetype == "gym-workout" and (proj.postprod_config_json or "{}") == "{}":
-                proj.postprod_config_json = _default_postprod_json("gym-workout")
+            if (proj.postprod_config_json or "{}") in ("{}", prev_default):
+                proj.postprod_config_json = _default_postprod_json(payload.archetype)
             session.add(proj)
             session.commit()
         assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
         if not assets:
             raise HTTPException(status_code=400, detail="Scan at least one media asset before running AI Director")
         archetype_val = proj.archetype
+        recipe_spec = get_recipe_spec(archetype_val)
+        tech_glossary = (
+            payload.tech_glossary if payload.tech_glossary is not None else list(recipe_spec.default_glossary)
+        )
         video_assets = [a for a in assets if a.role != "bgm"] or assets
-        primary_asset = next((a for a in video_assets if a.role in ("main", "screen")), video_assets[0])
+        non_webcam_videos = [a for a in video_assets if a.role != "webcam"] or video_assets
+        primary_asset = next((a for a in non_webcam_videos if a.role in ("screen", "main")), non_webcam_videos[0])
         primary_source_path = primary_asset.source_path
         primary_duration_ms = primary_asset.duration_ms if primary_asset.duration_ms > 0 else 30_000
         video_asset_specs = [
-            (a.id, a.source_path, a.duration_ms, bool(getattr(a, "is_hdr", False))) for a in video_assets
+            (a.id, a.source_path, a.duration_ms, bool(getattr(a, "is_hdr", False)), a.role) for a in video_assets
         ]
         total_duration_ms = (
-            sum(max(d, 1000) for _, _, d, _ in video_asset_specs)
-            if archetype_val == "gym-workout"
+            sum(max(d, 1000) for _aid, _sp, d, _shdr, r in video_asset_specs if r != "webcam")
+            if recipe_spec.multi_clip_assembly
             else primary_duration_ms
         )
         whisper_override = None if payload.whisper_model == "auto" else payload.whisper_model
@@ -492,43 +519,63 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
             raise JobCancelledError()
         await queue.start_stage(job.id, stage_name="stt_bilingual", progress_pct=10.0, vram_used_gb=1.4)
         async with vram.stage("stt_bilingual", estimated_vram_gb=1.4, unload_cb=stt_provider.unload):
+            from app.stt.provider import SilenceInterval, STTResult, TranscribedWord
+
             stt_res = await stt_provider.transcribe(
                 primary_source_path,
                 language_hint=payload.language_hint,
-                tech_glossary=payload.tech_glossary,
+                tech_glossary=tech_glossary,
                 model_override=whisper_override,
             )
-            # Multi-clip STT: transcribe additional non-gym clips up to 4 and offset timestamps
+            all_words = [
+                TranscribedWord(
+                    text=w.text,
+                    start_ms=w.start_ms,
+                    end_ms=w.end_ms,
+                    language=w.language,
+                    confidence=w.confidence,
+                    is_filler=w.is_filler,
+                    media_asset_id=w.media_asset_id or primary_asset.id,
+                )
+                for w in stt_res.words
+            ]
+            all_sils = [
+                SilenceInterval(
+                    start_ms=s.start_ms,
+                    end_ms=s.end_ms,
+                    media_asset_id=s.media_asset_id or primary_asset.id,
+                )
+                for s in stt_res.silences
+            ]
+            # Multi-clip STT: keep local per-asset timestamps & true media_asset_id ownership
             if archetype_val != "gym-workout" and len(video_asset_specs) > 1:
-                from app.stt.provider import SilenceInterval, STTResult, TranscribedWord
-
-                all_words = list(stt_res.words)
-                all_sils = list(stt_res.silences)
-                offset_ms = max(0, primary_duration_ms)
-                for _aid, spath, sdur, _shdr in video_asset_specs[1:4]:
-                    if spath == primary_source_path:
+                for aid, spath, _sdur, _shdr, role in video_asset_specs[:4]:
+                    if aid == primary_asset.id or spath == primary_source_path:
+                        continue
+                    # Skip silent webcam unless it's a react recipe where reactor mic lives on webcam
+                    if role == "webcam" and archetype_val != "react":
                         continue
                     extra_stt = await stt_provider.transcribe(
                         spath,
                         language_hint=payload.language_hint,
-                        tech_glossary=payload.tech_glossary,
+                        tech_glossary=tech_glossary,
                         model_override=whisper_override,
                     )
                     for w in extra_stt.words:
                         all_words.append(
                             TranscribedWord(
                                 text=w.text,
-                                start_ms=w.start_ms + offset_ms,
-                                end_ms=w.end_ms + offset_ms,
+                                start_ms=w.start_ms,
+                                end_ms=w.end_ms,
                                 language=w.language,
                                 confidence=w.confidence,
                                 is_filler=w.is_filler,
+                                media_asset_id=aid,
                             )
                         )
                     for s in extra_stt.silences:
-                        all_sils.append(SilenceInterval(start_ms=s.start_ms + offset_ms, end_ms=s.end_ms + offset_ms))
-                    offset_ms += max(1000, sdur)
-                stt_res = STTResult(language=stt_res.language, words=all_words, silences=all_sils)
+                        all_sils.append(SilenceInterval(start_ms=s.start_ms, end_ms=s.end_ms, media_asset_id=aid))
+            stt_res = STTResult(language=stt_res.language, words=all_words, silences=all_sils)
             await queue.record_stage(
                 job.id,
                 stage_name="stt_bilingual",
@@ -542,8 +589,8 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
         await queue.start_stage(job.id, stage_name="vision_roi", progress_pct=40.0, vram_used_gb=1.0)
         async with vram.stage("vision_roi", estimated_vram_gb=1.0, unload_cb=vision_analyzer.unload):
             vision_by_asset_id: dict[str, Any] = {}
-            if archetype_val == "gym-workout":
-                for aid, spath, _dur, _shdr in video_asset_specs:
+            if recipe_spec.multi_clip_assembly:
+                for aid, spath, _dur, _shdr, _role in video_asset_specs:
                     vision_by_asset_id[aid] = await vision_analyzer.analyze(spath, archetype=archetype_val)
                 vision_res = vision_by_asset_id[primary_asset.id]
                 total_sets = sum(len(v.active_sets) for v in vision_by_asset_id.values())
@@ -560,6 +607,12 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
                 )
             else:
                 vision_res = await vision_analyzer.analyze(primary_source_path, archetype=archetype_val)
+                vision_by_asset_id[primary_asset.id] = vision_res
+                webcam_spec = next((sp for sp in video_asset_specs if sp[4] == "webcam"), None)
+                if webcam_spec is not None and webcam_spec[0] != primary_asset.id:
+                    vision_by_asset_id[webcam_spec[0]] = await vision_analyzer.analyze(
+                        webcam_spec[1], archetype="talking-head"
+                    )
                 await queue.record_stage(
                     job.id,
                     stage_name="vision_roi",
@@ -814,7 +867,14 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
         video_assets = [a for a in assets if a.role != "bgm"]
         if not video_assets:
             raise HTTPException(status_code=400, detail="Scan at least one video asset before exporting")
-        primary_asset = next((a for a in video_assets if a.role in ("main", "screen")), video_assets[0])
+        recipe_spec = get_recipe_spec(proj.archetype)
+        non_webcam_videos = [a for a in video_assets if a.role != "webcam"] or video_assets
+        primary_asset = next((a for a in non_webcam_videos if a.role in ("screen", "main")), non_webcam_videos[0])
+        webcam_asset = (
+            next((a for a in video_assets if a.role == "webcam" and a.id != primary_asset.id), None)
+            if recipe_spec.supports_dual_cam_pip
+            else None
+        )
         bgm_asset = next((a for a in assets if a.role == "bgm"), None)
         audio_tracks = list(
             session.exec(select(AudioStream).where(AudioStream.media_asset_id == primary_asset.id)).all()
@@ -965,6 +1025,9 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             [c for c in clips if c.source_out_ms > c.source_in_ms],
             key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
         )
+        pip_path_val = Path(webcam_asset.source_path) if webcam_asset is not None else None
+        pip_offset_val = float(webcam_asset.sync_offset_ms) if webcam_asset is not None else 0.0
+        pip_has_audio_val = asset_has_audio.get(webcam_asset.id, False) if webcam_asset is not None else False
         clip_specs = tuple(
             ClipSegmentSpec(
                 source_in_ms=c.source_in_ms,
@@ -989,6 +1052,10 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 is_hdr=bool(getattr(assets_by_id[c.media_asset_id], "is_hdr", False))
                 if c.media_asset_id in assets_by_id
                 else bool(getattr(primary_asset, "is_hdr", False)),
+                pip_source_path=pip_path_val if (webcam_asset and c.media_asset_id != webcam_asset.id) else None,
+                pip_corner=c.pip_corner or "bottom-right",
+                pip_offset_ms=pip_offset_val,
+                pip_has_audio=pip_has_audio_val,
             )
             for c in ordered_clips
         )
@@ -1004,6 +1071,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             lut_path=lut_path,
             color=color_cfg,
             audio=audio_cfg,
+            audio_profile=recipe_spec.audio_profile,
             source_width=primary_asset.width,
             source_height=primary_asset.height,
             has_audio=has_audio,
@@ -1015,6 +1083,10 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             has_narration=has_narration,
             intro_outro_fade_sec=post_cfg.intro_outro_fade_sec,
             stabilize_video=post_cfg.stabilize_video,
+            pip_source_path=pip_path_val,
+            pip_corner=ordered_clips[0].pip_corner if ordered_clips else "bottom-right",
+            pip_offset_ms=pip_offset_val,
+            pip_has_audio=pip_has_audio_val,
         )
         has_transitions = any(cs.transition_type in ("crossfade", "fadeblack") for cs in clip_specs[1:])
         has_speed_or_stab = (
@@ -1025,7 +1097,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
         use_segmented = (
             len(clip_specs) > 4
             or has_transitions
-            or (len(clip_specs) >= 1 and has_speed_or_stab)
+            or (len(clip_specs) >= 1 and (has_speed_or_stab or pip_path_val is not None))
             or (
                 len(clip_specs) > 1
                 and any(
@@ -1192,22 +1264,31 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                         output_path=sh_out,
                         archetype=proj.archetype,
                         preset="9x16_60fps",
+                        video_codec=payload.video_codec,
                         burn_ass_path=sh_burn_ass,
                         lut_path=lut_path,
                         color=color_cfg,
                         audio=audio_cfg,
+                        audio_profile=recipe_spec.audio_profile,
                         source_width=sh_asset.width,
                         source_height=sh_asset.height,
                         has_audio=asset_has_audio.get(sh_asset.id, has_audio),
                         audio_track_count=asset_audio_track_counts.get(
                             sh_asset.id, 1 if asset_has_audio.get(sh_asset.id, False) else 0
                         ),
+                        is_hdr=bool(getattr(sh_asset, "is_hdr", False)),
                         trim_start_ms=sh.start_ms,
                         trim_end_ms=sh.end_ms,
                         short_layout=sh.layout_mode,
                         short_crop_x=crop_x,
                         bgm_path=bgm_path,
                         has_narration=has_narration,
+                        intro_outro_fade_sec=post_cfg.intro_outro_fade_sec,
+                        pip_source_path=pip_path_val
+                        if (sh.layout_mode == "split-screen" and webcam_asset and sh_asset.id != webcam_asset.id)
+                        else None,
+                        pip_offset_ms=pip_offset_val,
+                        pip_has_audio=pip_has_audio_val,
                     ),
                     caps,
                 )
@@ -1312,9 +1393,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                     "archetype": proj.archetype,
                     "preset": payload.preset,
                     "upscaler": sr_plan.backend,
-                    "audio_filter": build_gym_sfx_bed_filter(audio_cfg)
-                    if proj.archetype == "gym-workout"
-                    else build_voice_master_filter(audio_cfg),
+                    "audio_filter": build_master_audio_filter(audio_cfg, recipe_spec.audio_profile),
                 },
                 indent=2,
             ),
@@ -1793,6 +1872,9 @@ async def delete_project_asset(project_id: str, asset_id: str, request: Request)
 
         for clip in session.exec(select(TimelineClip).where(TimelineClip.media_asset_id == asset_id)).all():
             session.delete(clip)
+        for cut in session.exec(select(CutDecision).where(CutDecision.media_asset_id == asset_id)).all():
+            cut.media_asset_id = None
+            session.add(cut)
         for word in session.exec(select(TranscriptWord).where(TranscriptWord.media_asset_id == asset_id)).all():
             session.delete(word)
         for astrm in session.exec(select(AudioStream).where(AudioStream.media_asset_id == asset_id)).all():

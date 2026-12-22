@@ -93,8 +93,14 @@ def _rebuild_clips_from_cuts_and_words(
             )
         ).all()
     )
-    excised_global = [(c.start_ms, c.end_ms) for c in accepted_cuts]
     excised_by_asset: dict[str, list[tuple[int, int]]] = {}
+    unscoped_cuts: list[tuple[int, int]] = []
+    for c in accepted_cuts:
+        c_aid = getattr(c, "media_asset_id", None)
+        if c_aid:
+            excised_by_asset.setdefault(c_aid, []).append((c.start_ms, c.end_ms))
+        else:
+            unscoped_cuts.append((c.start_ms, c.end_ms))
     for w in deleted_words:
         excised_by_asset.setdefault(w.media_asset_id, []).append((w.start_ms, w.end_ms))
 
@@ -120,10 +126,13 @@ def _rebuild_clips_from_cuts_and_words(
     session.flush()
 
     t_cursor = 0
-    for asset in target_assets:
+    for asset_idx, asset in enumerate(target_assets):
         dur_ms = asset.duration_ms if asset.duration_ms > 0 else 30_000
-        cut_ranges = [*excised_global, *excised_by_asset.get(asset.id, [])]
-        spans = _subtract_intervals(dur_ms, cut_ranges, min_clip_ms=350, pad_ms=40)
+        # Legacy unscoped cuts (media_asset_id IS NULL) apply only to the primary asset so sibling clips stay intact
+        local_cuts = list(excised_by_asset.get(asset.id, []))
+        if asset_idx == 0 and unscoped_cuts:
+            local_cuts.extend(unscoped_cuts)
+        spans = _subtract_intervals(dur_ms, local_cuts, min_clip_ms=350, pad_ms=40)
         pref = pref_by_asset.get(asset.id)
         for s_in, s_out in spans:
             speed = pref.speed if pref else 1.0
@@ -199,6 +208,7 @@ def _clone_revision_with_maps(
     for cut in session.exec(select(CutDecision).where(CutDecision.revision_id == src_rev.id)).all():
         cloned_cut = CutDecision(
             revision_id=new_rev.id,
+            media_asset_id=getattr(cut, "media_asset_id", None),
             reason=cut.reason,
             start_ms=cut.start_ms,
             end_ms=cut.end_ms,
@@ -401,7 +411,7 @@ def apply_timeline_edit(session: Session, project: Project, req: TimelineEditReq
         target_clip = session.get(TimelineClip, target_clip_id)
         if not target_clip or target_clip.revision_id != new_rev.id:
             raise ValueError(f"Clip not found: {req.clip_id}")
-        target_clip.speed = max(0.5, min(2.0, float(req.speed)))
+        target_clip.speed = max(0.5, min(4.0, float(req.speed)))
         session.add(target_clip)
         session.flush()
         _repack_timeline_starts(session, new_rev.id)

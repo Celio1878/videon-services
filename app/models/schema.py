@@ -8,7 +8,16 @@ from uuid import uuid4
 
 from sqlmodel import Field, SQLModel
 
-ArchetypeType = Literal["gaming", "code-screen", "talking-head", "idea-pitch", "gym-workout"]
+ArchetypeType = Literal[
+    "gaming",
+    "code-screen",
+    "talking-head",
+    "idea-pitch",
+    "gym-workout",
+    "react",
+    "music",
+    "maintenance",
+]
 
 
 def _utcnow() -> datetime:
@@ -110,7 +119,8 @@ class CutDecision(SQLModel, table=True):
 
     id: str = Field(default_factory=_uuid, primary_key=True)
     revision_id: str = Field(foreign_key="timelinerevision.id", index=True)
-    reason: str = "silence"  # silence | filler | bad_take | pacing | highlight
+    media_asset_id: str | None = Field(default=None, foreign_key="mediaasset.id", index=True)
+    reason: str = "silence"  # silence | filler | bad_take | pacing | highlight | rest_gap | lead_trim
     start_ms: int
     end_ms: int
     accepted: bool = True

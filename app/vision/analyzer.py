@@ -196,6 +196,63 @@ def detect_active_sets_from_energy(
     return windows
 
 
+def detect_music_performance_bounds(
+    samples: list[tuple[int, float, float, float]],
+    duration_ms: int,
+    *,
+    pad_ms: int = 1500,
+) -> list[ActiveSetWindow]:
+    """Return a single continuous performance window trimming only dead lead-in / lead-out setup."""
+    dur = max(1000, duration_ms)
+    if not samples:
+        return [ActiveSetWindow(start_ms=0, end_ms=dur, peak_energy=1.0, subject_cx=0.5, subject_cy=0.45)]
+
+    times = np.array([s[0] for s in samples], dtype=np.int64)
+    energies = np.array([s[1] for s in samples], dtype=np.float32)
+    cxs = np.array([s[2] for s in samples], dtype=np.float32)
+    cys = np.array([s[3] for s in samples], dtype=np.float32)
+
+    p20 = float(np.percentile(energies, 20))
+    p80 = float(np.percentile(energies, 80))
+    spread = p80 - p20
+    if spread < 0.25:
+        total_e = float(np.sum(energies))
+        cx = float(np.sum(cxs * energies) / total_e) if total_e > 1e-6 else 0.5
+        cy = float(np.sum(cys * energies) / total_e) if total_e > 1e-6 else 0.45
+        return [
+            ActiveSetWindow(
+                start_ms=0,
+                end_ms=dur,
+                peak_energy=round(float(np.max(energies)), 3),
+                subject_cx=round(min(max(cx, 0.15), 0.85), 4),
+                subject_cy=round(min(max(cy, 0.15), 0.85), 4),
+            )
+        ]
+
+    thresh = p20 + 0.2 * spread
+    active_idx = np.nonzero(energies >= thresh)[0]
+    if active_idx.size == 0:
+        return [ActiveSetWindow(start_ms=0, end_ms=dur, peak_energy=float(np.max(energies)))]
+
+    first_ms = int(times[int(active_idx[0])])
+    last_ms = int(times[int(active_idx[-1])])
+    s_ms = max(0, first_ms - pad_ms)
+    e_ms = min(dur, max(s_ms + 1000, last_ms + pad_ms))
+    sl_e = energies[int(active_idx[0]) : int(active_idx[-1]) + 1]
+    w_sum = float(np.sum(sl_e))
+    cx = float(np.sum(cxs[int(active_idx[0]) : int(active_idx[-1]) + 1] * sl_e) / w_sum) if w_sum > 1e-6 else 0.5
+    cy = float(np.sum(cys[int(active_idx[0]) : int(active_idx[-1]) + 1] * sl_e) / w_sum) if w_sum > 1e-6 else 0.45
+    return [
+        ActiveSetWindow(
+            start_ms=s_ms,
+            end_ms=e_ms,
+            peak_energy=round(float(np.max(sl_e)), 3),
+            subject_cx=round(min(max(cx, 0.15), 0.85), 4),
+            subject_cy=round(min(max(cy, 0.15), 0.85), 4),
+        )
+    ]
+
+
 def smooth_crop_track(points: list[CropKeyframe], alpha: float = 0.25) -> list[CropKeyframe]:
     """Apply exponential moving average damping so 9:16 face crops never jitter frame-to-frame."""
     if not points:
@@ -254,8 +311,13 @@ async def ffmpeg_scdet_fallback(media_path: str, runner: MediaRunner | None) -> 
     return VisionAnalysisResult(shot_boundaries_ms=shots, motion_peaks_ms=shots[1:4])
 
 
-async def ffmpeg_gym_motion_fallback(media_path: str, runner: MediaRunner | None) -> VisionAnalysisResult:
-    """Zero-extra gym fallback extracting 1fps grayscale frames via FFmpeg for active-set detection."""
+async def ffmpeg_gym_motion_fallback(
+    media_path: str,
+    runner: MediaRunner | None,
+    *,
+    archetype: str = "gym-workout",
+) -> VisionAnalysisResult:
+    """Zero-extra fallback extracting 1fps grayscale frames via FFmpeg for motion/set/performance detection."""
     if runner is None or not runner.capabilities().ffmpeg_available:
         return VisionAnalysisResult()
     w, h = 160, 90
@@ -289,7 +351,12 @@ async def ffmpeg_gym_motion_fallback(media_path: str, runner: MediaRunner | None
         track.append(CropKeyframe(time_ms=t_ms, center_x=cx, center_y=cy, zoom=1.04))
 
     duration_ms = n_frames * 1000
-    active_sets = detect_active_sets_from_energy(samples, duration_ms)
+    if archetype == "music":
+        active_sets = detect_music_performance_bounds(samples, duration_ms)
+    elif archetype == "maintenance":
+        active_sets = detect_active_sets_from_energy(samples, duration_ms, min_set_ms=4000, merge_gap_ms=4000)
+    else:
+        active_sets = detect_active_sets_from_energy(samples, duration_ms)
     motion_peaks = [int((w_s.start_ms + w_s.end_ms) // 2) for w_s in active_sets]
     return VisionAnalysisResult(
         shot_boundaries_ms=[0, *[w_s.start_ms for w_s in active_sets if w_s.start_ms > 0]],
@@ -348,8 +415,8 @@ class OpenCVVisionAnalyzer:
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             duration_ms = int((total_frames / max(fps, 1.0)) * 1000) if total_frames > 0 else 0
 
-            # Sample ~2 fps; raise cap to 900 frames for long gym-workout recordings so sets stay well-resolved
-            max_samples = 900 if archetype == "gym-workout" else 240
+            # Sample ~2 fps; raise cap for long gym-workout, maintenance, and music recordings
+            max_samples = 900 if archetype == "gym-workout" else 600 if archetype in ("maintenance", "music") else 240
             target_step = max(1, int(round(fps / 2.0)))
             if total_frames > 0:
                 target_step = max(target_step, total_frames // max_samples)
@@ -469,6 +536,16 @@ class OpenCVVisionAnalyzer:
                 motion_peaks_ms = [int((w_s.start_ms + w_s.end_ms) // 2) for w_s in active_sets]
             if len(raw_faces) < 3 and motion_track:
                 raw_faces = motion_track
+        elif archetype == "maintenance":
+            active_sets = detect_active_sets_from_energy(
+                motion_samples, duration_ms, min_set_ms=4000, merge_gap_ms=4000
+            )
+            if len(raw_faces) < 3 and motion_track:
+                raw_faces = motion_track
+        elif archetype == "music":
+            active_sets = detect_music_performance_bounds(motion_samples, duration_ms)
+            if len(raw_faces) < 3 and motion_track:
+                raw_faces = motion_track
 
         if not raw_faces:
             raw_faces = [
@@ -507,8 +584,8 @@ class OpenCVVisionAnalyzer:
         try:
             import cv2  # noqa: F401
         except ImportError:
-            if archetype == "gym-workout":
-                return await ffmpeg_gym_motion_fallback(media_path, self._runner)
+            if archetype in ("gym-workout", "maintenance", "music"):
+                return await ffmpeg_gym_motion_fallback(media_path, self._runner, archetype=archetype)
             return await ffmpeg_scdet_fallback(media_path, self._runner)
 
         return await asyncio.to_thread(self._analyze_sync, media_path, archetype=archetype)

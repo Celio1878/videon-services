@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from app.core.config import Settings
 from app.core.resilience import CircuitBreaker, ProviderError, retry_provider_call
 from app.core.security import sanitize_untrusted_text
+from app.recipes.registry import get_recipe_spec
 
 
 class DirectorChapter(BaseModel):
@@ -117,6 +118,108 @@ def build_fallback_director_plan(*, archetype: str, duration_ms: int, language: 
                     end_ms=min(dur, 3500),
                     title="SET 01",
                     body="1080p 60fps Active-Set Montage",
+                )
+            ],
+        )
+    if archetype == "react":
+        return DirectorPlan(
+            summary_en=f"VideOn react commentary & highlights ({dur // 1000}s, 1080p60).",
+            summary_pt=f"Comentário e destaques react VideOn ({dur // 1000}s, 1080p60).",
+            seo_titles_en=["Reacting & Breaking It Down · 1080p 60fps"],
+            seo_titles_pt=["React e Análise Completa · Master 1080p 60fps"],
+            tags=["videon", "react", "reaction", "commentary", "1080p60", language],
+            chapters=[
+                DirectorChapter(start_ms=0, title_en="Setup & Context", title_pt="Introdução e Contexto"),
+                DirectorChapter(
+                    start_ms=min(dur - 500, dur // 2),
+                    title_en="Main Reaction",
+                    title_pt="Reação Principal",
+                ),
+            ],
+            shorts=[
+                DirectorShortHook(
+                    title_en="Best Reaction Moment",
+                    title_pt="Melhor Momento do React",
+                    start_ms=0,
+                    end_ms=short_end,
+                    hook_score=0.89,
+                )
+            ],
+            overlays=[
+                DirectorOverlaySuggestion(
+                    kind="lower-third",
+                    start_ms=500,
+                    end_ms=min(dur, 4000),
+                    title="REACT",
+                    body="Commentary & Breakdown",
+                )
+            ],
+        )
+    if archetype == "music":
+        return DirectorPlan(
+            summary_en=f"VideOn music performance master ({dur // 1000}s, 1080p60, dynamics preserved).",
+            summary_pt=f"Master de performance musical VideOn ({dur // 1000}s, 1080p60, dinâmica preservada).",
+            seo_titles_en=["Live Performance · Full-Spectrum 1080p 60fps"],
+            seo_titles_pt=["Performance Musical · Master 1080p 60fps"],
+            tags=["videon", "music", "guitar", "performance", "live", "1080p60", language],
+            chapters=[
+                DirectorChapter(start_ms=0, title_en="Intro & Groove", title_pt="Introdução"),
+                DirectorChapter(
+                    start_ms=min(dur - 500, dur // 2),
+                    title_en="Main Solo / Chorus",
+                    title_pt="Solo / Refrão Principal",
+                ),
+            ],
+            shorts=[
+                DirectorShortHook(
+                    title_en="Peak Performance Clip",
+                    title_pt="Trecho Principal",
+                    start_ms=0,
+                    end_ms=short_end,
+                    hook_score=0.88,
+                )
+            ],
+            overlays=[
+                DirectorOverlaySuggestion(
+                    kind="lower-third",
+                    start_ms=500,
+                    end_ms=min(dur, 4000),
+                    title="LIVE SESSION",
+                    body="Music-Safe Master · -14 LUFS",
+                )
+            ],
+        )
+    if archetype == "maintenance":
+        return DirectorPlan(
+            summary_en=f"VideOn maintenance tutorial & bench timelapse ({dur // 1000}s, 1080p60).",
+            summary_pt=f"Tutorial de manutenção e timelapse de bancada VideOn ({dur // 1000}s, 1080p60).",
+            seo_titles_en=["Complete Maintenance & Repair Guide · 1080p 60fps"],
+            seo_titles_pt=["Guia Completo de Manutenção e Reparo · 1080p 60fps"],
+            tags=["videon", "maintenance", "repair", "tech", "diy", "1080p60", language],
+            chapters=[
+                DirectorChapter(start_ms=0, title_en="STEP 01: Inspection", title_pt="PASSO 01: Inspeção"),
+                DirectorChapter(
+                    start_ms=min(dur - 500, dur // 2),
+                    title_en="STEP 02: Bench Work",
+                    title_pt="PASSO 02: Trabalho na Bancada",
+                ),
+            ],
+            shorts=[
+                DirectorShortHook(
+                    title_en="Key Repair Step",
+                    title_pt="Passo Principal do Reparo",
+                    start_ms=0,
+                    end_ms=short_end,
+                    hook_score=0.86,
+                )
+            ],
+            overlays=[
+                DirectorOverlaySuggestion(
+                    kind="lower-third",
+                    start_ms=500,
+                    end_ms=min(dur, 4000),
+                    title="STEP 01",
+                    body="Inspection & Setup",
                 )
             ],
         )
@@ -303,20 +406,16 @@ class OllamaDirectorProvider:
 
         vision_note = (
             f"You are also shown {len(b64_images)} real video keyframes; use them to accurately name "
-            "exercises/equipment, IDE code topics, or game moments in titles, chapters, and overlays.\n"
+            "exercises/equipment, IDE code topics, reacted clips, musical instruments, "
+            "electronics/guitar/PC repair parts, or game moments in titles, chapters, and overlays.\n"
             if b64_images
             else ""
         )
-        gym_guidance = (
-            "This is a gym/workout lifting montage (often without spoken narration). "
-            "Focus on energetic workout titles, lifting set chapters (SET 01, Working Sets), "
-            "fitness tags, and punchy 9:16 Shorts hooks.\n"
-            if archetype == "gym-workout"
-            else ""
-        )
+        recipe_guidance = get_recipe_spec(archetype).llm_guidance
+        recipe_block = f"{recipe_guidance}\n" if recipe_guidance else ""
         prompt = (
             f"You are VideOn AI Director for archetype '{archetype}' (duration {duration_ms}ms, lang {language}).\n"
-            f"{vision_note}{gym_guidance}"
+            f"{vision_note}{recipe_block}"
             f"Return ONLY valid JSON with keys: summary_en (str), summary_pt (str), "
             f"seo_titles_en (list[str]), seo_titles_pt (list[str]), tags (list[str]), "
             f"chapters (list[{{start_ms,title_en,title_pt}}]), "

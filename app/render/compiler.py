@@ -1,4 +1,4 @@
-"""Sanitized FFmpeg filtergraph compiler for 1440p 60fps mastering, 9:16 Shorts, and Linux DNxHR."""
+"""Sanitized FFmpeg filtergraph compiler for 1080p/1440p 60fps mastering, dual-cam PiP, 9:16 Shorts & DNxHR."""
 
 from __future__ import annotations
 
@@ -8,9 +8,8 @@ from pathlib import Path
 from app.audio.mastering import (
     AudioMasteringConfig,
     build_atempo_filter,
-    build_gym_bgm_mix_chains,
-    build_gym_sfx_bed_filter,
-    build_voice_master_filter,
+    build_bgm_mix_chains,
+    build_master_audio_filter,
 )
 from app.color.grading import ColorGradeConfig, build_color_filter
 from app.core.security import (
@@ -20,6 +19,7 @@ from app.core.security import (
     validate_filter_text,
 )
 from app.ingest.runner import FFmpegCapabilities
+from app.recipes.registry import get_recipe_spec
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,10 @@ class ClipSegmentSpec:
     has_audio: bool = True
     audio_track_count: int = 1
     is_hdr: bool = False
+    pip_source_path: Path | None = None
+    pip_corner: str = "bottom-right"
+    pip_offset_ms: float = 0.0
+    pip_has_audio: bool = False
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,7 @@ class RenderSpec:
     lut_path: Path | None = None
     color: ColorGradeConfig = ColorGradeConfig()
     audio: AudioMasteringConfig = AudioMasteringConfig()
+    audio_profile: str = ""
     source_width: int = 1920
     source_height: int = 1080
     has_audio: bool = True
@@ -68,6 +73,26 @@ class RenderSpec:
     intro_outro_fade_sec: float = 0.0
     stabilize_video: str = "off"  # off | mild | strong
     vidstab_trf_path: Path | None = None
+    pip_source_path: Path | None = None
+    pip_corner: str = "bottom-right"
+    pip_offset_ms: float = 0.0
+    pip_has_audio: bool = False
+
+
+def _resolve_audio_profile(spec: RenderSpec) -> str:
+    if spec.audio_profile:
+        return spec.audio_profile
+    return get_recipe_spec(spec.archetype).audio_profile
+
+
+def _pip_overlay_xy(corner: str) -> str:
+    if corner == "top-left":
+        return "36:36"
+    if corner == "top-right":
+        return "W-w-36:36"
+    if corner == "bottom-left":
+        return "36:H-h-36"
+    return "W-w-36:H-h-36"
 
 
 def _hdr_to_sdr_filter(is_hdr: bool, caps: FFmpegCapabilities) -> str:
@@ -148,9 +173,18 @@ def _build_scale_chain(
     spec: RenderSpec,
     in_pad: str,
     out_pad: str,
+    pip_pad: str | None = None,
 ) -> list[str]:
     """Build landscape, portrait blurred-pillarbox, or 9:16 crash-proof scaling chains."""
     if spec.preset == "9x16_60fps":
+        if spec.short_layout == "split-screen" and pip_pad is not None:
+            return [
+                f"{in_pad}scale={target_w}:{target_h // 2}:force_original_aspect_ratio=increase:flags={scaler},"
+                f"crop={target_w}:{target_h // 2}[v_top]",
+                f"{pip_pad}scale={target_w}:{target_h // 2}:force_original_aspect_ratio=increase:flags={scaler},"
+                f"crop={target_w}:{target_h // 2}[v_bot]",
+                f"[v_top][v_bot]vstack=inputs=2{out_pad}",
+            ]
         if spec.short_layout == "split-screen" and spec.source_width > spec.source_height:
             return [
                 f"{in_pad}split=2[s_top][s_bot]",
@@ -195,35 +229,45 @@ class FFmpegFiltergraphBuilder:
 
     @staticmethod
     def build_master_command(spec: RenderSpec, caps: FFmpegCapabilities) -> list[str]:
+        recipe_spec = get_recipe_spec(spec.archetype)
+        audio_profile = _resolve_audio_profile(spec)
         target_w, target_h = (
             (2560, 1440) if spec.preset == "1440p60" else (1080, 1920) if spec.preset == "9x16_60fps" else (1920, 1080)
         )
-        scaler = "spline" if spec.archetype == "code-screen" else "lanczos"
-        cas_strength = "0.35" if spec.archetype == "code-screen" else "0.25"
+        scaler = recipe_spec.scaler
+        cas_strength = recipe_spec.cas_strength
         color_expr = build_color_filter(spec.color, lut_path=spec.lut_path)
-        is_gym = spec.archetype == "gym-workout"
-        af_expr = build_gym_sfx_bed_filter(spec.audio) if is_gym else build_voice_master_filter(spec.audio)
+        af_expr = build_master_audio_filter(spec.audio, audio_profile)
         vcodec_args = _build_vcodec_args(caps, spec.video_codec)
 
         has_edl_clips = len(spec.clips) > 0 and spec.preset != "9x16_60fps"
         has_overlays = len(spec.overlay_pngs) > 0 and spec.preset != "9x16_60fps"
         has_bgm = spec.bgm_path is not None
+        has_pip = spec.pip_source_path is not None and not has_edl_clips
         is_portrait_to_16_9 = spec.preset != "9x16_60fps" and spec.source_height > spec.source_width
         is_split_short = (
             spec.preset == "9x16_60fps"
             and spec.short_layout == "split-screen"
-            and spec.source_width > spec.source_height
+            and (spec.source_width > spec.source_height or spec.pip_source_path is not None)
         )
         has_multitrack_audio = spec.has_audio and spec.audio_track_count >= 2
         needs_complex = (
-            has_edl_clips or has_overlays or has_bgm or is_portrait_to_16_9 or is_split_short or has_multitrack_audio
+            has_edl_clips
+            or has_overlays
+            or has_bgm
+            or has_pip
+            or is_portrait_to_16_9
+            or is_split_short
+            or has_multitrack_audio
         )
 
         pre_input_args: list[str] = []
+        trim_s_sec: float | None = None
+        trim_dur_sec: float | None = None
         if spec.preset == "9x16_60fps" and spec.trim_start_ms is not None and spec.trim_end_ms is not None:
-            start_s = max(0.0, spec.trim_start_ms / 1000.0)
-            dur_s = max(0.5, (spec.trim_end_ms - spec.trim_start_ms) / 1000.0)
-            pre_input_args = ["-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}"]
+            trim_s_sec = max(0.0, spec.trim_start_ms / 1000.0)
+            trim_dur_sec = max(0.5, (spec.trim_end_ms - spec.trim_start_ms) / 1000.0)
+            pre_input_args = ["-ss", f"{trim_s_sec:.3f}", "-t", f"{trim_dur_sec:.3f}"]
 
         if not needs_complex:
             vf_parts: list[str] = []
@@ -292,7 +336,7 @@ class FFmpegFiltergraphBuilder:
             args.extend(["-movflags", "+faststart", str(spec.output_path)])
             return sanitize_ffmpeg_command(args)
 
-        # Complex filtergraph path: multi-input EDL concat + portrait pillarbox + overlays + BGM/mastered audio
+        # Complex filtergraph path: EDL concat + dual-cam PiP + portrait pillarbox + overlays + BGM/mastered audio
         fc_chains: list[str] = []
         video_inputs: list[Path] = [spec.input_path]
         video_index_map: dict[Path, int] = {spec.input_path: 0}
@@ -306,16 +350,33 @@ class FFmpegFiltergraphBuilder:
         for extra_vid in video_inputs[1:]:
             extra_inputs.extend(["-i", str(extra_vid)])
 
+        pip_idx: int | None = None
+        if has_pip and spec.pip_source_path is not None:
+            pip_idx = len(video_inputs)
+            if trim_s_sec is not None and trim_dur_sec is not None:
+                pip_s = max(0.0, trim_s_sec + spec.pip_offset_ms / 1000.0)
+                extra_inputs.extend(["-ss", f"{pip_s:.3f}", "-t", f"{trim_dur_sec:.3f}"])
+            elif abs(spec.pip_offset_ms) >= 5.0:
+                pip_s = max(0.0, spec.pip_offset_ms / 1000.0)
+                extra_inputs.extend(["-ss", f"{pip_s:.3f}"])
+            extra_inputs.extend(["-i", str(spec.pip_source_path)])
+
+        next_idx = len(video_inputs) + (1 if pip_idx is not None else 0)
         bgm_idx: int | None = None
         if has_bgm and spec.bgm_path is not None:
-            bgm_idx = len(video_inputs)
+            bgm_idx = next_idx
+            next_idx += 1
             extra_inputs.extend(["-stream_loop", "-1", "-i", str(spec.bgm_path)])
 
-        overlay_start_idx = len(video_inputs) + (1 if bgm_idx is not None else 0)
+        overlay_start_idx = next_idx
         for png_path, _ov_s, _ov_e in spec.overlay_pngs if has_overlays else ():
             extra_inputs.extend(["-i", str(png_path)])
 
-        clips_have_audio = any(c.has_audio for c in spec.clips) if has_edl_clips else spec.has_audio
+        clips_have_audio = (
+            any(c.has_audio for c in spec.clips)
+            if has_edl_clips
+            else (spec.has_audio or (pip_idx is not None and spec.pip_has_audio))
+        )
         already_scaled = False
         if has_edl_clips:
             multi_source = len(video_inputs) > 1
@@ -389,9 +450,27 @@ class FFmpegFiltergraphBuilder:
             v_cur = "[v_base]"
             a_cur = "[a_base]"
         else:
-            v_cur = "[0:v]"
+            hdr_main = _hdr_to_sdr_filter(spec.is_hdr, caps)
+            if hdr_main:
+                fc_chains.append(f"[0:v]{hdr_main}[v_sdr]")
+                v_cur = "[v_sdr]"
+            else:
+                v_cur = "[0:v]"
             a_cur = "[0:a]"
-            if has_multitrack_audio:
+            if pip_idx is not None and spec.has_audio and spec.pip_has_audio:
+                ratio = max(2.0, min(12.0, abs(spec.audio.game_ducking_db) * 0.6))
+                fc_chains.append(
+                    f"[{pip_idx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[pmic_sc][pmic_mix]"
+                )
+                fc_chains.append("[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo[psrc]")
+                fc_chains.append(
+                    f"[psrc][pmic_sc]sidechaincompress=threshold=0.03:ratio={ratio:.1f}:attack=25:release=250[pduck]"
+                )
+                fc_chains.append("[pduck][pmic_mix]amix=inputs=2:duration=first:normalize=0[a_pip_mix]")
+                a_cur = "[a_pip_mix]"
+            elif pip_idx is not None and not spec.has_audio and spec.pip_has_audio:
+                a_cur = f"[{pip_idx}:a:0]"
+            elif has_multitrack_audio:
                 ratio = max(2.0, min(12.0, abs(spec.audio.game_ducking_db) * 0.6))
                 fc_chains.append("[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[mic_sc][mic_mix]")
                 fc_chains.append("[0:a:1]aformat=sample_rates=48000:channel_layouts=stereo[game_norm]")
@@ -410,9 +489,20 @@ class FFmpegFiltergraphBuilder:
                     spec=spec,
                     in_pad=v_cur,
                     out_pad="[v_scaled]",
+                    pip_pad=f"[{pip_idx}:v:0]" if (pip_idx is not None and is_split_short) else None,
                 )
             )
             v_cur = "[v_scaled]"
+
+        # Composite 16:9 dual-cam PiP overlay when NOT already stacked in 9:16 split-screen
+        if pip_idx is not None and not is_split_short:
+            pip_w = max(240, (int(round(target_w * 0.26)) // 2) * 2)
+            xy = _pip_overlay_xy(spec.pip_corner)
+            fc_chains.append(
+                f"[{pip_idx}:v:0]scale={pip_w}:-2:flags={scaler},pad=iw+6:ih+6:3:3:color=#F59E0B[v_pip_box]"
+            )
+            fc_chains.append(f"{v_cur}[v_pip_box]overlay={xy}:eof_action=pass:shortest=0[v_pipped]")
+            v_cur = "[v_pipped]"
 
         post_parts: list[str] = []
         if spec.preset != "9x16_60fps":
@@ -437,23 +527,22 @@ class FFmpegFiltergraphBuilder:
         output_has_audio = False
         needs_shortest = False
         if bgm_idx is not None and clips_have_audio:
-            if is_gym:
-                fc_chains.extend(
-                    build_gym_bgm_mix_chains(
-                        spec.audio,
-                        sfx_pad=a_cur,
-                        bgm_pad=f"[{bgm_idx}:a]",
-                        out_pad="[a_master]",
-                        has_narration=spec.has_narration,
-                    )
+            fc_chains.extend(
+                build_bgm_mix_chains(
+                    spec.audio,
+                    main_pad=a_cur,
+                    bgm_pad=f"[{bgm_idx}:a]",
+                    out_pad="[a_master]",
+                    audio_profile=audio_profile,
+                    has_narration=spec.has_narration,
                 )
-            else:
-                fc_chains.append(f"{a_cur}[{bgm_idx}:a]amix=inputs=2:duration=first:normalize=0,{af_expr}[a_master]")
+            )
             a_cur = "[a_master]"
             output_has_audio = True
         elif bgm_idx is not None:
+            bgm_vol = max(-24.0, min(0.0, spec.audio.bgm_volume_db))
             fc_chains.append(
-                f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,{build_voice_master_filter(spec.audio)}[a_master]"
+                f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={bgm_vol:.1f}dB,{af_expr}[a_master]"
             )
             a_cur = "[a_master]"
             output_has_audio = True
@@ -522,10 +611,11 @@ class FFmpegFiltergraphBuilder:
         *,
         force_audio_track: bool = True,
     ) -> list[str]:
-        """Build a fast pre-input-seeked (`-ss`/`-to`) segment render command with speed & anti-click fades."""
+        """Build a fast pre-input-seeked (`-ss`/`-to`) segment render with speed (up to 4x), dual-cam PiP & fades."""
+        recipe_spec = get_recipe_spec(spec.archetype)
         target_w, target_h = (2560, 1440) if spec.preset == "1440p60" else (1920, 1080)
-        scaler = "spline" if spec.archetype == "code-screen" else "lanczos"
-        cas_strength = "0.35" if spec.archetype == "code-screen" else "0.25"
+        scaler = recipe_spec.scaler
+        cas_strength = recipe_spec.cas_strength
         color_expr = build_color_filter(spec.color, lut_path=spec.lut_path)
         vcodec_args = _build_vcodec_args(caps, spec.video_codec)
 
@@ -535,7 +625,7 @@ class FFmpegFiltergraphBuilder:
         s_sec = max(0.0, clip.source_in_ms / 1000.0)
         e_sec = max(s_sec + 0.1, clip.source_out_ms / 1000.0)
         dur_sec = max(0.1, e_sec - s_sec)
-        spd = max(0.5, min(2.0, float(getattr(clip, "speed", 1.0))))
+        spd = max(0.5, min(4.0, float(getattr(clip, "speed", 1.0))))
         eff_dur = max(0.1, dur_sec / spd)
 
         v_parts: list[str] = []
@@ -550,6 +640,9 @@ class FFmpegFiltergraphBuilder:
             cy = max(0.0, min(1.0, clip.zoom_center_y))
             v_parts.append(f"crop=trunc(iw/{z:.2f}/2)*2:trunc(ih/{z:.2f}/2)*2:(iw-ow)*{cx:.2f}:(ih-oh)*{cy:.2f}")
 
+        has_pip = clip.pip_source_path is not None and clip.pip_source_path != src_path
+        v_stage_pad = "[v_base]" if has_pip else "[v_out]"
+
         if c_h > c_w:
             fc_v = [
                 f"[0:v:0]{','.join(v_parts) + ',' if v_parts else ''}split=2[p_bg][p_fg]",
@@ -557,18 +650,30 @@ class FFmpegFiltergraphBuilder:
                 f"crop={target_w}:{target_h},boxblur=24:6[p_bg_blur]",
                 f"[p_fg]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags={scaler}[p_fg_fit]",
                 f"[p_bg_blur][p_fg_fit]overlay=(W-w)/2:(H-h)/2,cas=strength={cas_strength},"
-                f"settb=AVTB,fps=60,setsar=1,{color_expr},format=yuv420p[v_out]",
+                f"settb=AVTB,fps=60,setsar=1,{color_expr},format=yuv420p{v_stage_pad}",
             ]
         else:
             v_parts.append(_landscape_scale_expr(c_w, c_h, target_w, target_h, scaler))
             v_parts.extend(
                 [f"cas=strength={cas_strength}", "settb=AVTB", "fps=60", "setsar=1", color_expr, "format=yuv420p"]
             )
-            fc_v = [f"[0:v:0]{','.join(v_parts)}[v_out]"]
+            fc_v = [f"[0:v:0]{','.join(v_parts)}{v_stage_pad}"]
 
         extra_inputs: list[str] = []
+        if has_pip and clip.pip_source_path is not None:
+            pip_s = max(0.0, s_sec + clip.pip_offset_ms / 1000.0)
+            pip_e = max(pip_s + 0.1, e_sec + clip.pip_offset_ms / 1000.0)
+            extra_inputs.extend(["-ss", f"{pip_s:.3f}", "-to", f"{pip_e:.3f}", "-i", str(clip.pip_source_path)])
+            pip_w = max(240, (int(round(target_w * 0.26)) // 2) * 2)
+            pip_spd = f",setpts=PTS/{spd:.3f}" if abs(spd - 1.0) >= 0.01 else ""
+            xy = _pip_overlay_xy(clip.pip_corner)
+            fc_v.append(
+                f"[1:v:0]scale={pip_w}:-2:flags={scaler}{pip_spd},fps=60,pad=iw+6:ih+6:3:3:color=#F59E0B[v_pip_seg]"
+            )
+            fc_v.append(f"[v_base][v_pip_seg]overlay={xy}:eof_action=pass:shortest=0[v_out]")
+
         a_chains: list[str] = []
-        emit_audio = force_audio_track or clip.has_audio
+        emit_audio = force_audio_track or clip.has_audio or (has_pip and clip.pip_has_audio)
         atempo_str = build_atempo_filter(spd)
         ramp_s = min(0.025, max(0.015, clip.crossfade_ms / 1000.0)) if clip.crossfade_ms >= 15 else 0.0
         fade_tail = ""
@@ -578,7 +683,21 @@ class FFmpegFiltergraphBuilder:
         tempo_tail = f",{atempo_str}" if atempo_str else ""
 
         if emit_audio:
-            if clip.has_audio and clip.audio_track_count >= 2:
+            if has_pip and clip.has_audio and clip.pip_has_audio:
+                ratio = max(2.0, min(12.0, abs(spec.audio.game_ducking_db) * 0.6))
+                a_chains.extend(
+                    [
+                        "[1:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[pmic_sc][pmic_mix]",
+                        "[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo[psrc]",
+                        f"[psrc][pmic_sc]sidechaincompress=threshold=0.03:ratio={ratio:.1f}:attack=25:release=250[pduck]",
+                        f"[pduck][pmic_mix]amix=inputs=2:duration=first:normalize=0{tempo_tail}{fade_tail}[a_out]",
+                    ]
+                )
+            elif has_pip and not clip.has_audio and clip.pip_has_audio:
+                a_chains.append(
+                    f"[1:a:0]aformat=sample_rates=48000:channel_layouts=stereo{tempo_tail}{fade_tail}[a_out]"
+                )
+            elif clip.has_audio and clip.audio_track_count >= 2:
                 ratio = max(2.0, min(12.0, abs(spec.audio.game_ducking_db) * 0.6))
                 a_chains.extend(
                     [
@@ -647,8 +766,8 @@ class FFmpegFiltergraphBuilder:
         segment_inputs: list[tuple[Path, float, str, int]] | None = None,
     ) -> list[str]:
         """Concatenate pre-rendered segments with optional xfade/acrossfade, vidstab, fades, BGM, overlays, ASS."""
-        is_gym = spec.archetype == "gym-workout"
-        af_expr = build_gym_sfx_bed_filter(spec.audio) if is_gym else build_voice_master_filter(spec.audio)
+        audio_profile = _resolve_audio_profile(spec)
+        af_expr = build_master_audio_filter(spec.audio, audio_profile)
         vcodec_args = _build_vcodec_args(caps, spec.video_codec)
         has_overlays = len(spec.overlay_pngs) > 0
         has_bgm = spec.bgm_path is not None
@@ -779,28 +898,25 @@ class FFmpegFiltergraphBuilder:
         output_has_audio = False
         needs_shortest = False
         if bgm_idx is not None and has_segment_audio:
-            if is_gym:
-                fc_chains.extend(
-                    build_gym_bgm_mix_chains(
-                        spec.audio,
-                        sfx_pad=a_cur,
-                        bgm_pad=f"[{bgm_idx}:a]",
-                        out_pad="[a_pre_fade]" if a_fade_suffix else "[a_master]",
-                        has_narration=spec.has_narration,
-                    )
+            fc_chains.extend(
+                build_bgm_mix_chains(
+                    spec.audio,
+                    main_pad=a_cur,
+                    bgm_pad=f"[{bgm_idx}:a]",
+                    out_pad="[a_pre_fade]" if a_fade_suffix else "[a_master]",
+                    audio_profile=audio_profile,
+                    has_narration=spec.has_narration,
                 )
-                if a_fade_suffix:
-                    fc_chains.append(f"[a_pre_fade]anull{a_fade_suffix}[a_master]")
-            else:
-                fc_chains.append(
-                    f"{a_cur}[{bgm_idx}:a]amix=inputs=2:duration=first:normalize=0,{af_expr}{a_fade_suffix}[a_master]"
-                )
+            )
+            if a_fade_suffix:
+                fc_chains.append(f"[a_pre_fade]anull{a_fade_suffix}[a_master]")
             a_cur = "[a_master]"
             output_has_audio = True
         elif bgm_idx is not None:
+            bgm_vol = max(-24.0, min(0.0, spec.audio.bgm_volume_db))
             fc_chains.append(
-                f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
-                f"{build_voice_master_filter(spec.audio)}{a_fade_suffix}[a_master]"
+                f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={bgm_vol:.1f}dB,"
+                f"{af_expr}{a_fade_suffix}[a_master]"
             )
             a_cur = "[a_master]"
             output_has_audio = True

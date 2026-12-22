@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from app.ingest.runner import MediaRunner
 from app.jobs.vram import RTX3070VRAMStageManager
+from app.recipes.registry import get_recipe_spec
 
 
 @dataclass(frozen=True)
@@ -31,10 +32,10 @@ def plan_upscale_strategy(
             bypass_reason="1080p60 native output skips AI upscaling",
             scale_factor=1.0,
         )
-    if archetype == "code-screen":
+    if get_recipe_spec(archetype).skip_real_esrgan:
         return SuperResolutionPlan(
             backend="lanczos_cas",
-            bypass_reason="code-screen archetype enforces text-safe Lanczos+CAS scaling",
+            bypass_reason=f"{archetype} archetype enforces text-safe Lanczos+CAS scaling",
             scale_factor=2560 / 1920,
         )
     return SuperResolutionPlan(
@@ -162,6 +163,9 @@ def generate_thumbnail_png(
         "talking-head": (56, 189, 248),
         "idea-pitch": (16, 185, 129),
         "gym-workout": (249, 115, 22),
+        "react": (236, 72, 153),
+        "music": (234, 179, 8),
+        "maintenance": (45, 212, 191),
     }.get(archetype, (245, 158, 11))
 
     badge_font = _load_font(22)

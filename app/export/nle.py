@@ -32,7 +32,8 @@ def export_otio(
             continue
         asset = assets_by_id.get(clip.media_asset_id)
         src_url = Path(asset.source_path).as_uri() if asset else ""
-        dur_frames = max(1, _ms_to_frames(clip.source_out_ms - clip.source_in_ms, fps))
+        spd = max(0.25, float(getattr(clip, "speed", 1.0)))
+        dur_frames = max(1, _ms_to_frames(int(round((clip.source_out_ms - clip.source_in_ms) / spd)), fps))
         start_frames = _ms_to_frames(clip.source_in_ms, fps)
         otio_clips.append(
             {
@@ -53,6 +54,8 @@ def export_otio(
                         "zoom_center_x": clip.zoom_center_x,
                         "zoom_center_y": clip.zoom_center_y,
                         "pip_corner": clip.pip_corner,
+                        "speed": spd,
+                        "transition_type": getattr(clip, "transition_type", "cut"),
                         "crossfade_ms": clip.crossfade_ms,
                     }
                 },
@@ -167,7 +170,8 @@ def export_fcpxml(
     for clip in clips:
         if not clip.enabled:
             continue
-        dur_frames = max(1, _ms_to_frames(clip.source_out_ms - clip.source_in_ms, fps))
+        spd = max(0.25, float(getattr(clip, "speed", 1.0)))
+        dur_frames = max(1, _ms_to_frames(int(round((clip.source_out_ms - clip.source_in_ms) / spd)), fps))
         in_frames = _ms_to_frames(clip.source_in_ms, fps)
         ET.SubElement(
             spine,
@@ -229,8 +233,10 @@ def export_mlt(
     for clip in clips:
         if not clip.enabled:
             continue
+        spd = max(0.25, float(getattr(clip, "speed", 1.0)))
         in_f = _ms_to_frames(clip.source_in_ms, fps)
-        out_f = max(in_f, _ms_to_frames(clip.source_out_ms, fps) - 1)
+        eff_dur_ms = int(round((clip.source_out_ms - clip.source_in_ms) / spd))
+        out_f = max(in_f, _ms_to_frames(clip.source_in_ms + eff_dur_ms, fps) - 1)
         entry_el = ET.SubElement(
             playlist,
             "entry",

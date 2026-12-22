@@ -17,11 +17,21 @@ class AudioMasteringConfig:
 
 
 def build_atempo_filter(speed: float) -> str:
-    """Build chained pitch-preserved FFmpeg `atempo` filters for any speed in [0.5, 2.0]."""
-    s = max(0.5, min(2.0, float(speed)))
+    """Build chained pitch-preserved FFmpeg `atempo` filters for any speed in [0.5, 4.0]."""
+    s = max(0.5, min(4.0, float(speed)))
     if abs(s - 1.0) < 0.01:
         return ""
-    return f"atempo={s:.3f}"
+    parts: list[str] = []
+    rem = s
+    while rem > 2.0:
+        parts.append("atempo=2.000")
+        rem /= 2.0
+    while rem < 0.5:
+        parts.append("atempo=0.500")
+        rem /= 0.5
+    if abs(rem - 1.0) >= 0.005 or not parts:
+        parts.append(f"atempo={rem:.3f}")
+    return ",".join(parts)
 
 
 def build_voice_master_filter(cfg: AudioMasteringConfig) -> str:
@@ -34,6 +44,29 @@ def build_voice_master_filter(cfg: AudioMasteringConfig) -> str:
         "highpass=f=80,"
         "equalizer=f=3200:t=q:w=1.2:g=2.5,"
         "acompressor=threshold=-18dB:ratio=3:attack=10:release=120,"
+        f"loudnorm=I={lufs}:TP={tp}:LRA=11"
+    )
+    return validate_filter_text(chain)
+
+
+def build_music_master_filter(cfg: AudioMasteringConfig) -> str:
+    """Full-spectrum music mastering (guitar/singing/drums/instruments): ZERO afftdn, 30Hz HPF, limiter, EBU R128."""
+    lufs = max(-24.0, min(-9.0, cfg.lufs_target))
+    tp = max(-3.0, min(-0.5, cfg.true_peak_db))
+    chain = f"highpass=f=30,alimiter=limit=0.95:attack=5:release=50,loudnorm=I={lufs}:TP={tp}:LRA=13"
+    return validate_filter_text(chain)
+
+
+def build_workbench_master_filter(cfg: AudioMasteringConfig) -> str:
+    """Speech-clear technical workbench mastering (tames PC fan/fume extractor hum)."""
+    lufs = max(-24.0, min(-9.0, cfg.lufs_target))
+    tp = max(-3.0, min(-0.5, cfg.true_peak_db))
+    denoise_prefix = "afftdn=nf=-22:tn=1,adeclick," if cfg.denoise_enabled else ""
+    chain = (
+        f"{denoise_prefix}"
+        "highpass=f=90,"
+        "equalizer=f=3000:t=q:w=1.2:g=2.0,"
+        "acompressor=threshold=-18dB:ratio=3:attack=8:release=120,"
         f"loudnorm=I={lufs}:TP={tp}:LRA=11"
     )
     return validate_filter_text(chain)
@@ -62,6 +95,17 @@ def build_gym_sfx_bed_filter(cfg: AudioMasteringConfig) -> str:
         f"loudnorm=I={lufs}:TP={tp}:LRA=11"
     )
     return validate_filter_text(chain)
+
+
+def build_master_audio_filter(cfg: AudioMasteringConfig, audio_profile: str = "voice") -> str:
+    """Dispatch the canonical FFmpeg audio mastering chain for the given recipe audio_profile."""
+    if audio_profile == "gym_sfx":
+        return build_gym_sfx_bed_filter(cfg)
+    if audio_profile == "music_instrument":
+        return build_music_master_filter(cfg)
+    if audio_profile == "workbench_hybrid":
+        return build_workbench_master_filter(cfg)
+    return build_voice_master_filter(cfg)
 
 
 def build_gym_bgm_mix_chains(
@@ -95,6 +139,51 @@ def build_gym_bgm_mix_chains(
             f"{bgm_pad}aformat=sample_rates=48000:channel_layouts=stereo,volume={bgm_vol:.1f}dB[gym_bgm]",
             f"[gym_sfx][gym_bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
             f"loudnorm=I={lufs}:TP={tp}:LRA=11{out_pad}",
+        ]
+    validate_complex_filtergraph(";".join(chains))
+    return chains
+
+
+def build_bgm_mix_chains(
+    cfg: AudioMasteringConfig,
+    *,
+    main_pad: str,
+    bgm_pad: str,
+    out_pad: str,
+    audio_profile: str = "voice",
+    has_narration: bool = False,
+) -> list[str]:
+    """Mix main audio with BGM across ALL recipes honoring `bgm_volume_db` and narration ducking."""
+    if audio_profile == "gym_sfx":
+        return build_gym_bgm_mix_chains(
+            cfg,
+            sfx_pad=main_pad,
+            bgm_pad=bgm_pad,
+            out_pad=out_pad,
+            has_narration=has_narration,
+        )
+
+    bgm_vol = max(-24.0, min(0.0, cfg.bgm_volume_db))
+    master_flt = build_master_audio_filter(cfg, audio_profile)
+
+    if audio_profile == "music_instrument":
+        # Clean backing-track blend with zero sidechain pumping
+        chains = [
+            f"{bgm_pad}aformat=sample_rates=48000:channel_layouts=stereo,volume={bgm_vol:.1f}dB[mus_bgm]",
+            f"{main_pad}[mus_bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,{master_flt}{out_pad}",
+        ]
+    elif has_narration:
+        ratio = max(2.0, min(10.0, abs(cfg.game_ducking_db) * 0.4))
+        chains = [
+            f"{main_pad}asplit=2[vox_sc][vox_mix]",
+            f"{bgm_pad}aformat=sample_rates=48000:channel_layouts=stereo,volume={bgm_vol:.1f}dB[bgm_raw]",
+            f"[bgm_raw][vox_sc]sidechaincompress=threshold=0.03:ratio={ratio:.1f}:attack=25:release=250[bgm_ducked]",
+            f"[vox_mix][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,{master_flt}{out_pad}",
+        ]
+    else:
+        chains = [
+            f"{bgm_pad}aformat=sample_rates=48000:channel_layouts=stereo,volume={bgm_vol:.1f}dB[bgm_lvl]",
+            f"{main_pad}[bgm_lvl]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,{master_flt}{out_pad}",
         ]
     validate_complex_filtergraph(";".join(chains))
     return chains

@@ -47,6 +47,7 @@ REQUIRED_SERVICE_FILES = [
     "app/ingest/proxy.py",
     "app/jobs/vram.py",
     "app/jobs/queue.py",
+    "app/recipes/registry.py",
     "app/recipes/director.py",
     "app/render/compiler.py",
     "app/export/nle.py",

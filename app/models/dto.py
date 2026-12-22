@@ -6,7 +6,32 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-ArchetypeLiteral = Literal["gaming", "code-screen", "talking-head", "idea-pitch", "gym-workout"]
+ArchetypeLiteral = Literal[
+    "gaming",
+    "code-screen",
+    "talking-head",
+    "idea-pitch",
+    "gym-workout",
+    "react",
+    "music",
+    "maintenance",
+]
+
+
+class RecipeSummaryResponse(BaseModel):
+    id: str
+    label_en: str
+    label_pt: str
+    audio_profile: str
+    default_lut: str
+    default_thumbnail_theme: str
+    default_thumbnail_style: str
+    shorts_layout: str
+    multi_clip_assembly: bool
+    supports_dual_cam_pip: bool
+    default_denoise_enabled: bool
+    skip_real_esrgan: bool
+    default_glossary: list[str] = Field(default_factory=list)
 
 
 class HealthResponse(BaseModel):
@@ -77,6 +102,7 @@ class MediaAssetResponse(BaseModel):
 class MediaBrowseFile(BaseModel):
     name: str
     path: str
+    relpath: str = ""
     size_bytes: int
     ext: str
     root: str
@@ -129,7 +155,7 @@ class DirectRequest(BaseModel):
     archetype: ArchetypeLiteral | None = None
     language_hint: Literal["auto", "pt-BR", "en"] = "auto"
     whisper_model: Literal["auto", "small", "medium", "large-v3-turbo"] = "auto"
-    tech_glossary: list[str] = Field(default_factory=lambda: ["FastAPI", "SQLite", "NVENC", "DaVinci Resolve"])
+    tech_glossary: list[str] | None = None
 
 
 class TimelineEditRequest(BaseModel):
@@ -160,7 +186,7 @@ class TimelineEditRequest(BaseModel):
     source_out_ms: int | None = Field(default=None, ge=0)
     direction: Literal["left", "right"] | None = None
     enabled: bool | None = None
-    speed: float | None = Field(default=None, ge=0.5, le=2.0)
+    speed: float | None = Field(default=None, ge=0.5, le=4.0)
     transition_type: Literal["cut", "crossfade", "fadeblack"] | None = None
     crossfade_ms: int | None = Field(default=None, ge=0, le=1000)
     overlay_id: str | None = None
@@ -178,7 +204,16 @@ class PostProdUpdateRequest(BaseModel):
     bgm_volume_db: float = Field(default=-4.0, ge=-24.0, le=0.0)
     intro_outro_fade_sec: float = Field(default=0.0, ge=0.0, le=2.0)
     stabilize_video: Literal["off", "mild", "strong"] = "off"
-    lut_name: Literal["neutral_clean", "warm_talking_head", "gaming_punch", "crisp_screen", "gym_grit"] = "neutral_clean"
+    lut_name: Literal[
+        "neutral_clean",
+        "warm_talking_head",
+        "gaming_punch",
+        "crisp_screen",
+        "gym_grit",
+        "react_pop",
+        "stage_warm",
+        "bench_crisp",
+    ] = "neutral_clean"
     exposure: float = Field(default=0.0, ge=-1.0, le=1.0)
     contrast: float = Field(default=1.0, ge=0.5, le=2.0)
     saturation: float = Field(default=1.0, ge=0.0, le=2.0)
@@ -355,7 +390,19 @@ class ThumbnailRegenerateRequest(BaseModel):
     subheadline: str = Field(default="", max_length=120)
     badge: str = Field(default="", max_length=36)
     brand_handle: str = Field(default="", max_length=40)
-    theme: Literal["cinema_amber", "neon_gaming", "code_terminal", "warm_studio", "gym_grit"] | None = None
+    theme: (
+        Literal[
+            "cinema_amber",
+            "neon_gaming",
+            "code_terminal",
+            "warm_studio",
+            "gym_grit",
+            "react_pop",
+            "stage_warm",
+            "bench_crisp",
+        ]
+        | None
+    ) = None
     frame_pct: float = Field(default=0.25, ge=0.0, le=0.95)
     secondary_frame_pct: float | None = Field(default=None, ge=0.0, le=0.95)
     enhance_frame: bool = True

@@ -1,4 +1,4 @@
-"""5 Archetype Edit Recipes (gaming, code-screen, talking-head, idea-pitch, gym-workout) + Shorts + Subtitles."""
+"""8 Archetype Edit Recipes + Shorts + Subtitles (Registry-Driven)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from app.models.schema import (
     TimelineRevision,
     TranscriptWord,
 )
+from app.recipes.registry import get_recipe_spec
 from app.stt.provider import STTResult
 from app.vision.analyzer import ActiveSetWindow, VisionAnalysisResult, choose_pip_corner
 
@@ -94,6 +95,95 @@ def subtract_cut_intervals(
     return kept or [(0, dur)]
 
 
+def _merge_spans(spans: list[tuple[int, int]], *, merge_gap_ms: int = 0) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        if s <= merged[-1][1] + merge_gap_ms:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _build_maintenance_segments_for_asset(
+    *,
+    asset: MediaAsset,
+    asset_words: list[Any],
+    active_sets: list[ActiveSetWindow],
+) -> tuple[list[tuple[int, int, float, float, float, float, str]], list[tuple[int, int]]]:
+    """Partition a maintenance asset into 1.0x spoken, 2x-3x bench-timelapse, and excised rest_gap spans.
+
+    Returns (segments, rest_gaps) where each segment is:
+        (source_in_ms, source_out_ms, speed, zoom, cx, cy, transition_type)
+    """
+    a_dur = asset.duration_ms if asset.duration_ms > 0 else 30_000
+    speech_raw = [(max(0, w.start_ms - 250), min(a_dur, w.end_ms + 250)) for w in asset_words if w.end_ms > w.start_ms]
+    speech_spans = _merge_spans(speech_raw, merge_gap_ms=1800)
+
+    def _overlaps_active(s: int, e: int) -> ActiveSetWindow | None:
+        best: ActiveSetWindow | None = None
+        best_ov = 0
+        for win in active_sets:
+            ov = min(e, win.end_ms) - max(s, win.start_ms)
+            if ov > best_ov:
+                best_ov = ov
+                best = win
+        return best if best_ov >= 2000 else None
+
+    segments: list[tuple[int, int, float, float, float, float, str]] = []
+    rest_gaps: list[tuple[int, int]] = []
+
+    if not speech_spans:
+        if not active_sets:
+            return [(0, a_dur, 1.0, 1.0, 0.5, 0.5, "cut")], []
+        cursor = 0
+        for win in active_sets:
+            s_in = max(0, min(win.start_ms, a_dur))
+            s_out = min(a_dur, max(s_in, win.end_ms))
+            if s_in - cursor >= 1500:
+                rest_gaps.append((cursor, s_in))
+            dur = s_out - s_in
+            if dur >= 350:
+                spd = 1.0 if dur < 6000 else (2.0 if dur < 12000 else 3.0)
+                tr = "crossfade" if segments else "cut"
+                segments.append((s_in, s_out, spd, 1.12, win.subject_cx, win.subject_cy, tr))
+            cursor = max(cursor, s_out)
+        if a_dur - cursor >= 1500:
+            rest_gaps.append((cursor, a_dur))
+        return segments or [(0, a_dur, 1.0, 1.0, 0.5, 0.5, "cut")], rest_gaps
+
+    cursor = 0
+    for sp_s, sp_e in speech_spans:
+        # Handle gap before this spoken segment
+        if sp_s - cursor >= 1500:
+            gap_win = _overlaps_active(cursor, sp_s)
+            gap_dur = sp_s - cursor
+            if gap_win is not None and gap_dur >= 6000:
+                spd = 2.0 if gap_dur < 12000 else 3.0
+                tr = "crossfade" if segments else "cut"
+                segments.append((cursor, sp_s, spd, 1.12, gap_win.subject_cx, gap_win.subject_cy, tr))
+            elif gap_dur >= 1500:
+                rest_gaps.append((cursor, sp_s))
+        if sp_e - sp_s >= 350:
+            tr = "crossfade" if (segments and segments[-1][2] > 1.05) else "cut"
+            segments.append((sp_s, sp_e, 1.0, 1.0, 0.5, 0.5, tr))
+        cursor = max(cursor, sp_e)
+
+    if a_dur - cursor >= 1500:
+        tail_win = _overlaps_active(cursor, a_dur)
+        tail_dur = a_dur - cursor
+        if tail_win is not None and tail_dur >= 6000:
+            spd = 2.0 if tail_dur < 12000 else 3.0
+            segments.append((cursor, a_dur, spd, 1.12, tail_win.subject_cx, tail_win.subject_cy, "crossfade"))
+        else:
+            rest_gaps.append((cursor, a_dur))
+
+    return segments or [(0, a_dur, 1.0, 1.0, 0.5, 0.5, "cut")], rest_gaps
+
+
 def build_archetype_rough_cut(
     session: Session,
     *,
@@ -105,9 +195,14 @@ def build_archetype_rough_cut(
     vision_by_asset_id: dict[str, VisionAnalysisResult] | None = None,
 ) -> tuple[TimelineRevision, dict[str, Any]]:
     """Assemble an editable TimelineRevision, TranscriptWords, CaptionCues, Overlays, and 9:16 Shorts."""
+    spec = get_recipe_spec(project.archetype)
     video_assets = [a for a in assets if a.role != "bgm"] or assets
-    primary_asset = next((a for a in video_assets if a.role in ("main", "screen")), video_assets[0])
+    non_webcam_assets = [a for a in video_assets if a.role != "webcam"] or video_assets
+    primary_asset = next((a for a in non_webcam_assets if a.role in ("screen", "main")), non_webcam_assets[0])
     duration_ms = primary_asset.duration_ms if primary_asset.duration_ms > 0 else 30_000
+
+    # For dual-cam PiP recipes, webcam stays overlaid rather than concatenated onto V1
+    timeline_assets = non_webcam_assets if (spec.supports_dual_cam_pip and len(non_webcam_assets) > 0) else video_assets
 
     rev = TimelineRevision(
         project_id=project.id,
@@ -128,12 +223,12 @@ def build_archetype_rough_cut(
         session.delete(old_short)
     session.flush()
 
-    # 1. Persist TranscriptWords
+    # 1. Persist TranscriptWords with true per-asset ownership
     for idx, w in enumerate(stt.words):
         session.add(
             TranscriptWord(
                 project_id=project.id,
-                media_asset_id=primary_asset.id,
+                media_asset_id=w.media_asset_id or primary_asset.id,
                 word_index=idx,
                 text=w.text,
                 language=w.language,
@@ -144,39 +239,49 @@ def build_archetype_rough_cut(
             )
         )
 
-    # 2. CutDecisions (silences + fillers + archetype highlights)
+    # 2. CutDecisions (recipe-aware; music skips mid-song silences & fillers completely)
     cuts: list[CutDecision] = []
-    for sil in stt.silences:
-        if sil.end_ms - sil.start_ms >= 500:
-            cuts.append(
-                CutDecision(
-                    revision_id=rev.id,
-                    reason="silence",
-                    start_ms=sil.start_ms,
-                    end_ms=sil.end_ms,
-                    accepted=True,
-                    confidence=0.92,
+    if spec.silence_cut_min_ms is not None:
+        for sil in stt.silences:
+            if sil.end_ms - sil.start_ms >= spec.silence_cut_min_ms:
+                cuts.append(
+                    CutDecision(
+                        revision_id=rev.id,
+                        media_asset_id=sil.media_asset_id or primary_asset.id,
+                        reason="silence",
+                        start_ms=sil.start_ms,
+                        end_ms=sil.end_ms,
+                        accepted=True,
+                        confidence=0.92,
+                    )
                 )
-            )
-    for w in stt.words:
-        if w.is_filler:
-            cuts.append(
-                CutDecision(
-                    revision_id=rev.id,
-                    reason="filler",
-                    start_ms=w.start_ms,
-                    end_ms=w.end_ms,
-                    accepted=project.archetype in ("talking-head", "idea-pitch"),
-                    confidence=0.86,
+    if spec.cut_fillers:
+        for w in stt.words:
+            if w.is_filler:
+                cuts.append(
+                    CutDecision(
+                        revision_id=rev.id,
+                        media_asset_id=w.media_asset_id or primary_asset.id,
+                        reason="filler",
+                        start_ms=w.start_ms,
+                        end_ms=w.end_ms,
+                        accepted=True,
+                        confidence=0.86,
+                    )
                 )
-            )
     for c in cuts:
         session.add(c)
 
-    # 3. Build non-destructive TimelineClips tailored to the 5 archetypes
-    accepted_cut_ranges = [(c.start_ms, c.end_ms) for c in cuts if c.accepted]
+    # 3. Build non-destructive TimelineClips tailored to all 8 archetypes
+    primary_cut_ranges = [
+        (c.start_ms, c.end_ms)
+        for c in cuts
+        if c.accepted and (c.media_asset_id is None or c.media_asset_id == primary_asset.id)
+    ]
     gym_assembled_sets: list[tuple[int, MediaAsset, int, int, int, ActiveSetWindow]] = []
+    maintenance_steps: list[tuple[int, MediaAsset, int, int, int, float]] = []
     t_assembled_ms = duration_ms
+
     if project.archetype == "gym-workout":
         t_cursor = 0
         set_counter = 0
@@ -199,7 +304,6 @@ def build_archetype_rough_cut(
                     )
                 ]
 
-            # Pad 1.5s lead-in and 1.0s rack-out, then merge overlapping intervals within the same clip
             padded: list[tuple[int, int, ActiveSetWindow]] = []
             for win in raw_windows:
                 if win.start_ms >= a_dur:
@@ -217,13 +321,13 @@ def build_archetype_rough_cut(
             if not padded:
                 padded = [(0, a_dur, ActiveSetWindow(0, a_dur, 10.0, 0.5, 0.45))]
 
-            # Record excised walk-in / rest gaps / walk-out as accepted CutDecisions
             gap_cursor = 0
             for s_in, s_out, _w in padded:
                 if s_in - gap_cursor >= 1000:
                     session.add(
                         CutDecision(
                             revision_id=rev.id,
+                            media_asset_id=asset.id,
                             reason="rest_gap",
                             start_ms=gap_cursor,
                             end_ms=s_in,
@@ -236,6 +340,7 @@ def build_archetype_rough_cut(
                 session.add(
                     CutDecision(
                         revision_id=rev.id,
+                        media_asset_id=asset.id,
                         reason="rest_gap",
                         start_ms=gap_cursor,
                         end_ms=a_dur,
@@ -264,6 +369,110 @@ def build_archetype_rough_cut(
                 gym_assembled_sets.append((set_counter, asset, s_in, s_out, t_cursor, win))
                 t_cursor += max(0, s_out - s_in)
         t_assembled_ms = max(1000, t_cursor)
+
+    elif project.archetype == "music":
+        # Performance-safe: trim only dead lead-in / lead-out setup, NEVER chop mid-song rests!
+        t_cursor = 0
+        for idx, asset in enumerate(timeline_assets):
+            a_dur = asset.duration_ms if asset.duration_ms > 0 else 30_000
+            a_vis = (vision_by_asset_id or {}).get(asset.id) or (
+                vision if asset.id == primary_asset.id else VisionAnalysisResult()
+            )
+            if a_vis.active_sets:
+                s_in = max(0, min(a_vis.active_sets[0].start_ms, max(0, a_dur - 1000)))
+                s_out = min(a_dur, max(s_in + 1000, a_vis.active_sets[-1].end_ms))
+            else:
+                s_in, s_out = 0, a_dur
+            if s_in >= 1500:
+                session.add(
+                    CutDecision(
+                        revision_id=rev.id,
+                        media_asset_id=asset.id,
+                        reason="lead_trim",
+                        start_ms=0,
+                        end_ms=s_in,
+                        accepted=True,
+                        confidence=0.88,
+                    )
+                )
+            if a_dur - s_out >= 1500:
+                session.add(
+                    CutDecision(
+                        revision_id=rev.id,
+                        media_asset_id=asset.id,
+                        reason="lead_trim",
+                        start_ms=s_out,
+                        end_ms=a_dur,
+                        accepted=True,
+                        confidence=0.88,
+                    )
+                )
+            session.add(
+                TimelineClip(
+                    revision_id=rev.id,
+                    media_asset_id=asset.id,
+                    track_name="V1",
+                    source_in_ms=s_in,
+                    source_out_ms=s_out,
+                    timeline_start_ms=t_cursor,
+                    zoom_scale=1.03,
+                    speed=1.0,
+                    transition_type="crossfade" if idx > 0 else "cut",
+                    crossfade_ms=350 if idx > 0 else 20,
+                )
+            )
+            t_cursor += max(0, s_out - s_in)
+        t_assembled_ms = max(1000, t_cursor)
+
+    elif project.archetype == "maintenance":
+        # Hybrid tutorial: 1.0x spoken steps + 2x-3x auto-timelapse on long non-speaking active bench work
+        t_cursor = 0
+        step_counter = 0
+        for asset in timeline_assets:
+            a_vis = (vision_by_asset_id or {}).get(asset.id) or (
+                vision if asset.id == primary_asset.id else VisionAnalysisResult()
+            )
+            asset_words = [w for w in stt.words if (w.media_asset_id or primary_asset.id) == asset.id]
+            segs, gaps = _build_maintenance_segments_for_asset(
+                asset=asset,
+                asset_words=asset_words,
+                active_sets=a_vis.active_sets,
+            )
+            for g_s, g_e in gaps:
+                session.add(
+                    CutDecision(
+                        revision_id=rev.id,
+                        media_asset_id=asset.id,
+                        reason="rest_gap",
+                        start_ms=g_s,
+                        end_ms=g_e,
+                        accepted=True,
+                        confidence=0.86,
+                    )
+                )
+            for s_in, s_out, spd, zoom, cx, cy, tr_type in segs:
+                step_counter += 1
+                session.add(
+                    TimelineClip(
+                        revision_id=rev.id,
+                        media_asset_id=asset.id,
+                        track_name="V1",
+                        source_in_ms=s_in,
+                        source_out_ms=s_out,
+                        timeline_start_ms=t_cursor,
+                        zoom_scale=zoom,
+                        zoom_center_x=cx,
+                        zoom_center_y=cy,
+                        pip_corner="bottom-right",
+                        speed=spd,
+                        transition_type=tr_type,
+                        crossfade_ms=300 if tr_type == "crossfade" else 20,
+                    )
+                )
+                maintenance_steps.append((step_counter, asset, s_in, s_out, t_cursor, spd))
+                t_cursor += max(100, int(round(max(1, s_out - s_in) / max(0.25, spd))))
+        t_assembled_ms = max(1000, t_cursor)
+
     elif project.archetype == "code-screen" and vision.code_rois:
         t_cursor = 0
         for roi in vision.code_rois:
@@ -302,6 +511,7 @@ def build_archetype_rough_cut(
                     crossfade_ms=20,
                 )
             )
+
     elif project.archetype == "gaming" and vision.motion_peaks_ms:
         t_cursor = 0
         for peak in vision.motion_peaks_ms:
@@ -324,7 +534,7 @@ def build_archetype_rough_cut(
             )
             t_cursor += s_out - s_in
         if t_cursor == 0:
-            for s_in, s_out in subtract_cut_intervals(duration_ms, accepted_cut_ranges):
+            for s_in, s_out in subtract_cut_intervals(duration_ms, primary_cut_ranges):
                 session.add(
                     TimelineClip(
                         revision_id=rev.id,
@@ -339,16 +549,22 @@ def build_archetype_rough_cut(
                     )
                 )
                 t_cursor += max(0, s_out - s_in)
+
     else:
-        # talking-head / idea-pitch: excise accepted silence/filler cuts and apply emphasis punch-ins
-        kept_spans = subtract_cut_intervals(duration_ms, accepted_cut_ranges)
+        # talking-head / idea-pitch / react: excise accepted silence/filler cuts and apply emphasis punch-ins
+        kept_spans = subtract_cut_intervals(duration_ms, primary_cut_ranges)
         if len(kept_spans) == 1 and duration_ms >= 2000:
             s0, e0 = kept_spans[0]
             mid = (s0 + e0) // 2
             kept_spans = [(s0, mid), (mid, e0)]
         t_cursor = 0
         for idx, (s_in, s_out) in enumerate(kept_spans):
-            zoom = 1.0 if idx % 2 == 0 else (1.12 if project.archetype == "talking-head" else 1.05)
+            if project.archetype == "react":
+                zoom = 1.0 if idx % 2 == 0 else 1.06
+            elif project.archetype == "talking-head":
+                zoom = 1.0 if idx % 2 == 0 else 1.12
+            else:
+                zoom = 1.0 if idx % 2 == 0 else 1.05
             session.add(
                 TimelineClip(
                     revision_id=rev.id,
@@ -358,10 +574,12 @@ def build_archetype_rough_cut(
                     source_out_ms=s_out,
                     timeline_start_ms=t_cursor,
                     zoom_scale=zoom,
+                    pip_corner="bottom-right",
                     crossfade_ms=20,
                 )
             )
             t_cursor += max(0, s_out - s_in)
+        t_assembled_ms = max(1000, t_cursor)
 
     # 4. CaptionCues grouped in chunks of up to 6 words with bilingual translation
     chunk_size = 6
@@ -386,7 +604,7 @@ def build_archetype_rough_cut(
         session.add(cue)
         cues.append(cue)
 
-    # 5. Overlays (code cards, Mermaid diagrams, lower-thirds, chapters)
+    # 5. Overlays (SET cards, STEP cards, minimal music title card, code/chapter cards)
     if project.archetype == "gym-workout" and gym_assembled_sets:
         for set_idx, asset, s_in, s_out, t_start, _win in gym_assembled_sets:
             clip_dur = max(1000, s_out - s_in)
@@ -402,6 +620,44 @@ def build_archetype_rough_cut(
                     payload_json=json.dumps({"body": Path(asset.source_path).stem}),
                 )
             )
+    elif project.archetype == "maintenance" and maintenance_steps:
+        for step_idx, asset, s_in, s_out, t_start, spd in maintenance_steps[:12]:
+            eff_dur = max(1000, int(round((s_out - s_in) / max(0.25, spd))))
+            ov_s = t_start + 300
+            ov_e = min(t_start + 3800, t_start + max(800, eff_dur - 200))
+            chap = plan.chapters[step_idx - 1] if step_idx - 1 < len(plan.chapters) else None
+            label = (
+                f"{chap.title_en}"
+                if chap and chap.title_en
+                else (
+                    f"Timelapse {spd:.0f}x · {Path(asset.source_path).stem}"
+                    if spd > 1.05
+                    else Path(asset.source_path).stem
+                )
+            )
+            session.add(
+                OverlayElement(
+                    revision_id=rev.id,
+                    kind="lower-third",
+                    start_ms=ov_s,
+                    end_ms=max(ov_s + 500, ov_e),
+                    title=f"STEP {step_idx:02d}",
+                    payload_json=json.dumps({"body": label[:100]}),
+                )
+            )
+    elif project.archetype == "music":
+        # Non-intrusive intro title card only (keep performance frame clean during solos/chorus)
+        ov_e = min(t_assembled_ms, 4000)
+        session.add(
+            OverlayElement(
+                revision_id=rev.id,
+                kind="lower-third",
+                start_ms=min(500, max(0, ov_e - 500)),
+                end_ms=max(500, ov_e),
+                title=project.name[:60],
+                payload_json=json.dumps({"body": "Live Session · Music-Safe Master"}),
+            )
+        )
     else:
         for ov in plan.overlays:
             ov_s = max(0, min(ov.start_ms, max(0, t_assembled_ms - 500)))
@@ -417,8 +673,8 @@ def build_archetype_rough_cut(
                 )
             )
 
-    # 6. 9:16 Shorts Candidates (split-screen for gaming/code-screen, single-face otherwise)
-    layout_mode = "split-screen" if project.archetype in ("gaming", "code-screen") else "single-face"
+    # 6. 9:16 Shorts Candidates (split-screen for gaming/code-screen/react, single-face otherwise)
+    layout_mode = spec.shorts_layout
     crop_json = json.dumps([{"time_ms": k.time_ms, "cx": k.center_x, "cy": k.center_y} for k in vision.face_track])
     if project.archetype == "gym-workout" and gym_assembled_sets:
         ranked_sets = sorted(gym_assembled_sets, key=lambda item: item[5].peak_energy, reverse=True)[:3]
@@ -491,7 +747,6 @@ def build_archetype_rough_cut(
     session.commit()
     session.refresh(rev)
 
-    # Clear unused select import warning if any
     _ = session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev.id)).all()
 
     metadata = {

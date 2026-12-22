@@ -20,7 +20,16 @@ from app.jobs.vram import RTX3070VRAMStageManager
 from app.llm.ollama import LLMProvider
 
 ThumbnailBackendId = Literal["auto", "video_frame", "sana_sprint", "flux_schnell_nf4"]
-ThumbnailThemeId = Literal["cinema_amber", "neon_gaming", "code_terminal", "warm_studio", "gym_grit"]
+ThumbnailThemeId = Literal[
+    "cinema_amber",
+    "neon_gaming",
+    "code_terminal",
+    "warm_studio",
+    "gym_grit",
+    "react_pop",
+    "stage_warm",
+    "bench_crisp",
+]
 ThumbnailPlatformId = Literal[
     "youtube",
     "shorts_reels",
@@ -133,6 +142,15 @@ THUMBNAIL_THEMES: dict[ThumbnailThemeId, ThumbnailTheme] = {
     "gym_grit": ThumbnailTheme(
         "gym_grit", "Gym Grit", (12, 12, 16), (68, 24, 10), (249, 115, 22), (255, 247, 237), (253, 186, 116)
     ),
+    "react_pop": ThumbnailTheme(
+        "react_pop", "React Pop", (16, 10, 28), (58, 20, 86), (236, 72, 153), (253, 242, 248), (249, 168, 212)
+    ),
+    "stage_warm": ThumbnailTheme(
+        "stage_warm", "Stage Warm", (22, 14, 10), (74, 38, 12), (234, 179, 8), (254, 252, 232), (253, 224, 71)
+    ),
+    "bench_crisp": ThumbnailTheme(
+        "bench_crisp", "Bench Crisp", (10, 18, 24), (20, 48, 56), (45, 212, 191), (240, 253, 250), (153, 246, 228)
+    ),
 }
 
 SOCIAL_PLATFORMS: dict[ThumbnailPlatformId, SocialPlatformSpec] = {
@@ -222,6 +240,9 @@ DEFAULT_THEME_BY_ARCHETYPE: dict[str, ThumbnailThemeId] = {
     "talking-head": "warm_studio",
     "idea-pitch": "cinema_amber",
     "gym-workout": "gym_grit",
+    "react": "react_pop",
+    "music": "stage_warm",
+    "maintenance": "bench_crisp",
 }
 
 DEFAULT_STYLE_BY_ARCHETYPE: dict[str, ConcreteThumbnailStyleId] = {
@@ -230,6 +251,9 @@ DEFAULT_STYLE_BY_ARCHETYPE: dict[str, ConcreteThumbnailStyleId] = {
     "talking-head": "linkedin_editorial",
     "idea-pitch": "magazine_cover",
     "gym-workout": "youtube_bold_impact",
+    "react": "split_screen_collage",
+    "music": "magazine_cover",
+    "maintenance": "dark_duotone_tech",
 }
 
 DIFFUSERS_THUMBNAIL_MODELS: dict[str, dict[str, str]] = {

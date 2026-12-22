@@ -13,6 +13,9 @@ LUT_PRESETS: dict[str, tuple[float, float, float]] = {
     "gaming_punch": (1.04, 1.03, 1.02),
     "crisp_screen": (0.99, 1.0, 1.02),
     "gym_grit": (1.05, 1.01, 0.96),
+    "react_pop": (1.05, 1.02, 1.03),
+    "stage_warm": (1.07, 1.01, 0.92),
+    "bench_crisp": (0.98, 1.02, 1.04),
 }
 
 

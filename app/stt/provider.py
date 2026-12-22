@@ -18,12 +18,14 @@ class TranscribedWord:
     language: str
     confidence: float
     is_filler: bool = False
+    media_asset_id: str | None = None
 
 
 @dataclass(frozen=True)
 class SilenceInterval:
     start_ms: int
     end_ms: int
+    media_asset_id: str | None = None
 
 
 @dataclass(frozen=True)

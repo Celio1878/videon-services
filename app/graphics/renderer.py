@@ -92,7 +92,15 @@ def build_ass_subtitles(
     return header + "\n" + "\n".join(events) + "\n"
 
 
-def _shift_cue_words(words_json: str, *, clip_in: int, clip_out: int, offset_ms: int) -> str:
+def _shift_cue_words(
+    words_json: str,
+    *,
+    clip_in: int,
+    clip_out: int,
+    offset_ms: int,
+    speed: float = 1.0,
+) -> str:
+    spd = max(0.25, float(speed))
     words = json.loads(words_json or "[]")
     shifted: list[dict[str, object]] = []
     for w in words:
@@ -100,14 +108,14 @@ def _shift_cue_words(words_json: str, *, clip_in: int, clip_out: int, offset_ms:
         w_e = int(w["end_ms"])
         if w_e <= clip_in or w_s >= clip_out:
             continue
-        ns = max(0, offset_ms + max(clip_in, w_s) - clip_in)
-        ne = max(ns + 10, offset_ms + min(clip_out, w_e) - clip_in)
+        ns = max(0, offset_ms + int(round((max(clip_in, w_s) - clip_in) / spd)))
+        ne = max(ns + 10, offset_ms + int(round((min(clip_out, w_e) - clip_in) / spd)))
         shifted.append({"text": w["text"], "start_ms": ns, "end_ms": ne})
     return json.dumps(shifted)
 
 
 def remap_cues_to_clips(cues: list[CaptionCue], clips: list[TimelineClip]) -> list[CaptionCue]:
-    """Remap source-time CaptionCues onto the assembled EDL timeline after cuts."""
+    """Remap source-time CaptionCues onto the assembled EDL timeline, honoring clip.speed."""
     enabled_clips = sorted(
         [c for c in clips if c.enabled and c.source_out_ms > c.source_in_ms],
         key=lambda c: c.timeline_start_ms,
@@ -118,7 +126,9 @@ def remap_cues_to_clips(cues: list[CaptionCue], clips: list[TimelineClip]) -> li
     remapped: list[CaptionCue] = []
     t_cursor = 0
     for clip in enabled_clips:
+        spd = max(0.25, float(getattr(clip, "speed", 1.0)))
         clip_dur = clip.source_out_ms - clip.source_in_ms
+        eff_dur = max(100, int(round(clip_dur / spd)))
         for cue in cues:
             if cue.end_ms <= clip.source_in_ms or cue.start_ms >= clip.source_out_ms:
                 continue
@@ -126,8 +136,8 @@ def remap_cues_to_clips(cues: list[CaptionCue], clips: list[TimelineClip]) -> li
             ov_e = min(clip.source_out_ms, cue.end_ms)
             if ov_e <= ov_s:
                 continue
-            new_s = t_cursor + (ov_s - clip.source_in_ms)
-            new_e = max(new_s + 50, t_cursor + (ov_e - clip.source_in_ms))
+            new_s = t_cursor + int(round((ov_s - clip.source_in_ms) / spd))
+            new_e = max(new_s + 50, t_cursor + int(round((ov_e - clip.source_in_ms) / spd)))
             remapped.append(
                 CaptionCue(
                     project_id=cue.project_id,
@@ -141,10 +151,11 @@ def remap_cues_to_clips(cues: list[CaptionCue], clips: list[TimelineClip]) -> li
                         clip_in=clip.source_in_ms,
                         clip_out=clip.source_out_ms,
                         offset_ms=t_cursor,
+                        speed=spd,
                     ),
                 )
             )
-        t_cursor += clip_dur
+        t_cursor += eff_dur
     return remapped or cues
 
 
