@@ -189,6 +189,50 @@ def build_bgm_mix_chains(
     return chains
 
 
+def build_dub_replace_chains(
+    cfg: AudioMasteringConfig,
+    *,
+    dub_pad: str,
+    bgm_pad: str | None,
+    out_pad: str,
+    audio_profile: str = "voice",
+) -> list[str]:
+    """Master a dubbed voice track, optionally mixing sidechain-ducked BGM underneath."""
+    master_flt = build_master_audio_filter(cfg, audio_profile)
+    if bgm_pad is None:
+        return [f"{dub_pad}aformat=sample_rates=48000:channel_layouts=stereo,{master_flt}{out_pad}"]
+    bgm_vol = max(-24.0, min(0.0, cfg.bgm_volume_db))
+    ratio = max(2.0, min(10.0, abs(cfg.game_ducking_db) * 0.4))
+    chains = [
+        f"{dub_pad}aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[dub_sc][dub_mix]",
+        f"{bgm_pad}aformat=sample_rates=48000:channel_layouts=stereo,volume={bgm_vol:.1f}dB[dub_bgm_raw]",
+        f"[dub_bgm_raw][dub_sc]sidechaincompress=threshold=0.03:ratio={ratio:.1f}:attack=25:release=250[dub_bgm_duck]",
+        f"[dub_mix][dub_bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,{master_flt}{out_pad}",
+    ]
+    validate_complex_filtergraph(";".join(chains))
+    return chains
+
+
+def build_dub_voiceover_duck_chains(
+    cfg: AudioMasteringConfig,
+    *,
+    orig_pad: str,
+    dub_pad: str,
+    out_pad: str,
+    audio_profile: str = "voice",
+) -> list[str]:
+    """Duck original audio by -18 dB underneath the synthesized dub track and normalize to target LUFS."""
+    master_flt = build_master_audio_filter(cfg, audio_profile)
+    chains = [
+        f"{dub_pad}aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[vo_sc][vo_mix]",
+        f"{orig_pad}aformat=sample_rates=48000:channel_layouts=stereo,volume=-18.0dB[orig_bed]",
+        "[orig_bed][vo_sc]sidechaincompress=threshold=0.03:ratio=4.0:attack=25:release=250[orig_ducked]",
+        f"[vo_mix][orig_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,{master_flt}{out_pad}",
+    ]
+    validate_complex_filtergraph(";".join(chains))
+    return chains
+
+
 def deepfilternet_available() -> bool:
     """Return True if optional DeepFilterNet package is installed."""
     try:

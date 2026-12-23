@@ -61,8 +61,14 @@ async def test_phase5_extras_and_codescreen_sr_bypass(tmp_path: Path) -> None:
     thumb = generate_thumbnail_png(out_path=tmp_path / "thumb.png", title="VideOn 1440p60", archetype="gaming")
     assert thumb.exists() and thumb.stat().st_size > 500
 
+    from tests.fakes import FakeTTSRouter
+
     adr = await synthesize_adr_voiceover_stage(
-        vram, language="en", text="Welcome to VideOn", out_wav_path=tmp_path / "adr.wav"
+        vram,
+        language="en",
+        text="Welcome to VideOn",
+        out_wav_path=tmp_path / "adr.wav",
+        tts_router=FakeTTSRouter(),
     )
     assert adr is not None and adr.exists()
 

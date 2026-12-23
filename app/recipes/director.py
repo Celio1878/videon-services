@@ -8,6 +8,14 @@ from typing import Any
 
 from sqlmodel import Session, select
 
+from app.core.languages import (
+    format_set_title,
+    format_step_title,
+    get_language_spec,
+    humanize_media_stem,
+    is_cjk_language,
+    normalize_language_code,
+)
 from app.llm.ollama import DirectorPlan
 from app.models.schema import (
     CaptionCue,
@@ -36,14 +44,52 @@ def _format_vtt_time(ms: int) -> str:
     return _format_srt_time(ms).replace(",", ".")
 
 
-def build_subtitle_files(cues: list[CaptionCue]) -> dict[str, dict[str, str]]:
-    """Generate synced `.srt` and `.vtt` subtitle strings for `pt-BR` and `en`."""
-    out: dict[str, dict[str, str]] = {"pt-BR": {"srt": "", "vtt": ""}, "en": {"srt": "", "vtt": ""}}
-    for lang in ("pt-BR", "en"):
+def _resolve_cue_text_for_lang(cue: CaptionCue, lang: str) -> str:
+    if lang == cue.language:
+        return cue.text
+    raw_map = getattr(cue, "translations_json", "{}") or "{}"
+    try:
+        parsed = json.loads(raw_map)
+        if isinstance(parsed, dict) and isinstance(parsed.get(lang), str) and parsed[lang].strip():
+            return str(parsed[lang])
+    except Exception:  # noqa: BLE001
+        pass
+    if cue.translated_text and lang in ("en", "pt-BR"):
+        return cue.translated_text
+    return cue.text
+
+
+def build_subtitle_files(
+    cues: list[CaptionCue],
+    languages: list[str] | None = None,
+) -> dict[str, dict[str, str]]:
+    """Generate synced `.srt` and `.vtt` subtitle strings for source + all translated/requested languages."""
+    lang_set: list[str] = []
+    for base in ("pt-BR", "en"):
+        if base not in lang_set:
+            lang_set.append(base)
+    for cue in cues:
+        if cue.language and cue.language not in lang_set:
+            lang_set.append(cue.language)
+        try:
+            tr_map = json.loads(getattr(cue, "translations_json", "{}") or "{}")
+            if isinstance(tr_map, dict):
+                for code in tr_map:
+                    if isinstance(code, str) and code and code not in lang_set:
+                        lang_set.append(code)
+        except Exception:  # noqa: BLE001
+            pass
+    for extra in languages or []:
+        norm = normalize_language_code(extra)
+        if norm not in lang_set:
+            lang_set.append(norm)
+
+    out: dict[str, dict[str, str]] = {lang: {"srt": "", "vtt": ""} for lang in lang_set}
+    for lang in lang_set:
         srt_lines: list[str] = []
         vtt_lines: list[str] = ["WEBVTT", ""]
         for idx, cue in enumerate(cues, start=1):
-            text = cue.text if lang == cue.language else (cue.translated_text or cue.text)
+            text = _resolve_cue_text_for_lang(cue, lang)
             srt_lines.extend(
                 [str(idx), f"{_format_srt_time(cue.start_ms)} --> {_format_srt_time(cue.end_ms)}", text, ""]
             )
@@ -581,43 +627,96 @@ def build_archetype_rough_cut(
             t_cursor += max(0, s_out - s_in)
         t_assembled_ms = max(1000, t_cursor)
 
-    # 4. CaptionCues grouped in chunks of up to 6 words with bilingual translation
-    chunk_size = 6
+    # 4. CaptionCues (script-aware grouping: CJK joins without spaces by ~16 chars, Latin by 6 words)
+    source_lang = normalize_language_code(stt.language)
+    try:
+        raw_targets = json.loads(getattr(project, "target_languages_json", "[]") or "[]")
+        target_langs = [normalize_language_code(x) for x in raw_targets if isinstance(x, str)]
+    except Exception:  # noqa: BLE001
+        target_langs = []
+
     cues: list[CaptionCue] = []
-    for i in range(0, len(stt.words), chunk_size):
-        grp = stt.words[i : i + chunk_size]
+    word_groups: list[list[Any]] = []
+    cur_grp: list[Any] = []
+    cur_cjk_chars = 0
+    for w in stt.words:
+        w_is_cjk = is_cjk_language(w.language)
+        if not cur_grp:
+            cur_grp.append(w)
+            cur_cjk_chars = len(w.text)
+            continue
+        if w_is_cjk:
+            if cur_cjk_chars + len(w.text) > 16:
+                word_groups.append(cur_grp)
+                cur_grp = [w]
+                cur_cjk_chars = len(w.text)
+            else:
+                cur_grp.append(w)
+                cur_cjk_chars += len(w.text)
+        else:
+            if len(cur_grp) >= 6:
+                word_groups.append(cur_grp)
+                cur_grp = [w]
+            else:
+                cur_grp.append(w)
+    if cur_grp:
+        word_groups.append(cur_grp)
+
+    for grp in word_groups:
         if not grp:
             continue
-        txt = " ".join(w.text for w in grp)
-        translated = plan.translated_cues_pt_to_en.get(
-            txt, f"[EN] {txt}" if grp[0].language == "pt-BR" else f"[PT] {txt}"
+        g_lang = normalize_language_code(grp[0].language)
+        txt = "".join(w.text for w in grp) if is_cjk_language(g_lang) else " ".join(w.text for w in grp)
+        tr_dict: dict[str, str] = {}
+        for tr_lang, mapping in (getattr(plan, "translated_cues", None) or {}).items():
+            if txt in mapping:
+                tr_dict[tr_lang] = mapping[txt]
+        legacy_tr = (
+            plan.translated_cues_pt_to_en.get(txt)
+            or tr_dict.get("en" if g_lang == "pt-BR" else "pt-BR")
+            or (f"[EN] {txt}" if g_lang == "pt-BR" else f"[PT] {txt}")
         )
         cue = CaptionCue(
             project_id=project.id,
-            language=grp[0].language,
+            language=g_lang,
             start_ms=grp[0].start_ms,
             end_ms=grp[-1].end_ms,
             text=txt,
-            translated_text=translated,
-            words_json=json.dumps([{"text": w.text, "start_ms": w.start_ms, "end_ms": w.end_ms} for w in grp]),
+            translated_text=legacy_tr,
+            translations_json=json.dumps(tr_dict, ensure_ascii=False),
+            words_json=json.dumps(
+                [{"text": w.text, "start_ms": w.start_ms, "end_ms": w.end_ms} for w in grp],
+                ensure_ascii=False,
+            ),
         )
         session.add(cue)
         cues.append(cue)
 
-    # 5. Overlays (SET cards, STEP cards, minimal music title card, code/chapter cards)
+    # 5. Overlays (SET cards humanized & localized, STEP cards, minimal music title card, code/chapter cards)
+    primary_ov_lang = (
+        normalize_language_code(project.primary_language)
+        if project.primary_language and project.primary_language != "auto"
+        else source_lang
+    )
     if project.archetype == "gym-workout" and gym_assembled_sets:
         for set_idx, asset, s_in, s_out, t_start, _win in gym_assembled_sets:
             clip_dur = max(1000, s_out - s_in)
             ov_s = t_start + 300
             ov_e = min(t_start + 3800, t_start + max(800, clip_dur - 200))
+            clean_body = humanize_media_stem(Path(asset.source_path).stem)
+            ov_translations = {
+                tl: {"title": format_set_title(set_idx, tl), "body": clean_body}
+                for tl in dict.fromkeys([primary_ov_lang, *target_langs])
+            }
             session.add(
                 OverlayElement(
                     revision_id=rev.id,
                     kind="lower-third",
                     start_ms=ov_s,
                     end_ms=max(ov_s + 500, ov_e),
-                    title=f"SET {set_idx:02d}",
-                    payload_json=json.dumps({"body": Path(asset.source_path).stem}),
+                    title=format_set_title(set_idx, primary_ov_lang),
+                    payload_json=json.dumps({"body": clean_body}, ensure_ascii=False),
+                    translations_json=json.dumps(ov_translations, ensure_ascii=False),
                 )
             )
     elif project.archetype == "maintenance" and maintenance_steps:
@@ -626,28 +725,45 @@ def build_archetype_rough_cut(
             ov_s = t_start + 300
             ov_e = min(t_start + 3800, t_start + max(800, eff_dur - 200))
             chap = plan.chapters[step_idx - 1] if step_idx - 1 < len(plan.chapters) else None
+            clean_stem = humanize_media_stem(Path(asset.source_path).stem)
             label = (
                 f"{chap.title_en}"
                 if chap and chap.title_en
                 else (
-                    f"Timelapse {spd:.0f}x · {Path(asset.source_path).stem}"
+                    f"{get_language_spec(primary_ov_lang).timelapse_label} {spd:.0f}x · {clean_stem}"
                     if spd > 1.05
-                    else Path(asset.source_path).stem
+                    else clean_stem
                 )
             )
+            ov_translations = {
+                tl: {
+                    "title": format_step_title(step_idx, tl),
+                    "body": (
+                        f"{get_language_spec(tl).timelapse_label} {spd:.0f}x · {clean_stem}"
+                        if (spd > 1.05 and not (chap and chap.title_en))
+                        else label[:100]
+                    ),
+                }
+                for tl in dict.fromkeys([primary_ov_lang, *target_langs])
+            }
             session.add(
                 OverlayElement(
                     revision_id=rev.id,
                     kind="lower-third",
                     start_ms=ov_s,
                     end_ms=max(ov_s + 500, ov_e),
-                    title=f"STEP {step_idx:02d}",
-                    payload_json=json.dumps({"body": label[:100]}),
+                    title=format_step_title(step_idx, primary_ov_lang),
+                    payload_json=json.dumps({"body": label[:100]}, ensure_ascii=False),
+                    translations_json=json.dumps(ov_translations, ensure_ascii=False),
                 )
             )
     elif project.archetype == "music":
         # Non-intrusive intro title card only (keep performance frame clean during solos/chorus)
         ov_e = min(t_assembled_ms, 4000)
+        ov_translations = {
+            tl: {"title": project.name[:60], "body": get_language_spec(tl).live_session_label}
+            for tl in dict.fromkeys([primary_ov_lang, *target_langs])
+        }
         session.add(
             OverlayElement(
                 revision_id=rev.id,
@@ -655,13 +771,22 @@ def build_archetype_rough_cut(
                 start_ms=min(500, max(0, ov_e - 500)),
                 end_ms=max(500, ov_e),
                 title=project.name[:60],
-                payload_json=json.dumps({"body": "Live Session · Music-Safe Master"}),
+                payload_json=json.dumps(
+                    {"body": get_language_spec(primary_ov_lang).live_session_label},
+                    ensure_ascii=False,
+                ),
+                translations_json=json.dumps(ov_translations, ensure_ascii=False),
             )
         )
     else:
-        for ov in plan.overlays:
+        for ov_idx, ov in enumerate(plan.overlays):
             ov_s = max(0, min(ov.start_ms, max(0, t_assembled_ms - 500)))
             ov_e = max(ov_s + 500, min(ov.end_ms, t_assembled_ms))
+            ov_tr: dict[str, dict[str, str]] = {}
+            for tl_code, loc_copy in (getattr(plan, "localized", None) or {}).items():
+                match_ov = next((x for x in loc_copy.overlays if x.index == ov_idx), None)
+                if match_ov is not None:
+                    ov_tr[tl_code] = {"title": match_ov.title, "body": match_ov.body}
             session.add(
                 OverlayElement(
                     revision_id=rev.id,
@@ -669,7 +794,8 @@ def build_archetype_rough_cut(
                     start_ms=ov_s,
                     end_ms=ov_e,
                     title=ov.title,
-                    payload_json=json.dumps({"body": ov.body}),
+                    payload_json=json.dumps({"body": ov.body}, ensure_ascii=False),
+                    translations_json=json.dumps(ov_tr, ensure_ascii=False),
                 )
             )
 
@@ -740,23 +866,29 @@ def build_archetype_rough_cut(
                 )
             )
 
-    subtitles_payload = build_subtitle_files(cues)
+    subtitles_payload = build_subtitle_files(cues, languages=[source_lang, *target_langs])
     archetype_val = project.archetype
-    project.active_revision_id = rev.id
-    session.add(project)
-    session.commit()
-    session.refresh(rev)
-
-    _ = session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev.id)).all()
-
     metadata = {
         "archetype": archetype_val,
+        "source_language": source_lang,
         "summary_en": plan.summary_en,
         "summary_pt": plan.summary_pt,
         "seo_titles_en": plan.seo_titles_en,
         "seo_titles_pt": plan.seo_titles_pt,
         "tags": plan.tags,
         "chapters": [c.model_dump() for c in plan.chapters],
+        "localized": {k: v.model_dump() for k, v in (getattr(plan, "localized", None) or {}).items()},
         "subtitles": subtitles_payload,
     }
+    project.active_revision_id = rev.id
+    project.director_metadata_json = json.dumps(
+        {k: v for k, v in metadata.items() if k != "subtitles"},
+        ensure_ascii=False,
+    )
+    session.add(project)
+    session.commit()
+    session.refresh(rev)
+
+    _ = session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev.id)).all()
+
     return rev, metadata

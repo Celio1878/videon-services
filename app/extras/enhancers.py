@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -187,18 +188,43 @@ async def synthesize_adr_voiceover_stage(
     language: str,
     text: str,
     out_wav_path: Path,
+    tts_router: object | None = None,
+    cues: Sequence[object] | None = None,
+    runner: MediaRunner | None = None,
+    total_duration_ms: int = 3000,
+    voice: str | None = None,
 ) -> Path | None:
-    """Synthesize Kokoro-82M / Piper ADR or bilingual dubbing track inside VRAM stage barrier."""
-    if language == "off" or not text.strip():
+    """Synthesize real cue-synced Kokoro-82M / MIT Piper ADR or bilingual dubbing track."""
+    if language == "off" or (not text.strip() and not cues):
         return None
-    async with vram.stage("kokoro_adr_dub", estimated_vram_gb=0.3):
-        out_wav_path.parent.mkdir(parents=True, exist_ok=True)
-        # Deterministic silent placeholder WAV when optional Kokoro weights aren't loaded
-        import wave
+    if tts_router is None:
+        from app.core.config import get_settings
+        from app.tts.providers import TTSRouter
 
-        with wave.open(str(out_wav_path), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(24000)
-            wf.writeframes(b"\x00\x00" * 2400)
-        return out_wav_path
+        tts_router = TTSRouter(get_settings())
+    from app.models.schema import CaptionCue
+    from app.tts.dubbing import synthesize_synced_dub_track
+
+    effective_cues: list[CaptionCue] = (
+        [c for c in cues if isinstance(c, CaptionCue)]
+        if cues
+        else [
+            CaptionCue(
+                project_id="adr",
+                language=language,
+                start_ms=0,
+                end_ms=max(1000, total_duration_ms),
+                text=text.strip(),
+            )
+        ]
+    )
+    return await synthesize_synced_dub_track(
+        vram=vram,
+        tts_router=tts_router,
+        runner=runner,
+        cues=effective_cues,
+        language=language,
+        total_duration_ms=total_duration_ms,
+        out_wav_path=out_wav_path,
+        voice=voice,
+    )

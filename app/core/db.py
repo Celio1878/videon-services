@@ -72,6 +72,22 @@ _TIMELINECLIP_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
 _CUTDECISION_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (("media_asset_id", "VARCHAR"),)
 
 
+_PROJECT_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("target_languages_json", "VARCHAR NOT NULL DEFAULT '[]'"),
+    ("director_metadata_json", "VARCHAR NOT NULL DEFAULT '{}'"),
+)
+
+
+_CAPTIONCUE_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("translations_json", "VARCHAR NOT NULL DEFAULT '{}'"),
+)
+
+
+_OVERLAYELEMENT_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("translations_json", "VARCHAR NOT NULL DEFAULT '{}'"),
+)
+
+
 def init_db(engine: Engine) -> None:
     """Create tables if not already migrated and add backward-compatible columns to existing SQLite DBs."""
     from app.models import schema as _schema  # noqa: F401
@@ -84,6 +100,9 @@ def init_db(engine: Engine) -> None:
                 ("mediaasset", _MEDIAASSET_MIGRATION_COLUMNS),
                 ("timelineclip", _TIMELINECLIP_MIGRATION_COLUMNS),
                 ("cutdecision", _CUTDECISION_MIGRATION_COLUMNS),
+                ("project", _PROJECT_MIGRATION_COLUMNS),
+                ("captioncue", _CAPTIONCUE_MIGRATION_COLUMNS),
+                ("overlayelement", _OVERLAYELEMENT_MIGRATION_COLUMNS),
             ):
                 rows = conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
                 existing_cols = {str(r[1]) for r in rows}

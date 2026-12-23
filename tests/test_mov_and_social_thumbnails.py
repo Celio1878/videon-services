@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.core.config import Settings
 from app.extras.thumbnails import (
@@ -244,6 +244,7 @@ def test_social_pack_presets_and_thumbnail_delete_api(client: TestClient, tmp_se
         f"/api/projects/{pid}/thumbnail/regenerate",
         json={
             "platforms": ["youtube", "linkedin_feed", "twitch_vod", "x_twitter"],
+            "backend": "video_frame",
             "style": "auto",
             "format": "jpg",
             "headline": "Deadlift PR",
@@ -329,3 +330,135 @@ def test_delete_project_and_asset_preserve_source_and_block_active_jobs(
     assert src.exists() and src.read_bytes() == b"precious-original"
     assert client.get(f"/api/projects/{pid}").status_code == 404
     assert all(isinstance(p, Project) is False for p in [])
+
+
+def test_thumbnail_auto_defaults_fast_pack_reuses_ai_and_job_finalizes(
+    client: TestClient,
+    tmp_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from PIL import Image
+
+    from app.extras import thumbnails as thumb_mod
+    from app.jobs.vram import RTX3070VRAMStageManager
+
+    # 1. Cache detection accurately tracks snapshot completeness without importing torch
+    empty_hf = tmp_path / "hf_empty"
+    assert thumb_mod.is_diffusers_model_cached("sana_sprint", empty_hf) is False
+    snap = (
+        empty_hf
+        / "hub"
+        / "models--Efficient-Large-Model--Sana_Sprint_0.6B_1024px_diffusers"
+        / "snapshots"
+        / "rev1"
+    )
+    (snap / "transformer").mkdir(parents=True)
+    (snap / "vae").mkdir(parents=True)
+    (snap / "model_index.json").write_text("{}", encoding="utf-8")
+    assert thumb_mod.is_diffusers_model_cached("sana_sprint", empty_hf) is True
+    assert thumb_mod.detect_thumbnail_backends(empty_hf)["sana_sprint"]["cached"] is True
+
+    # 2. _clear_torch_cache() never eagerly imports torch when unloaded
+    saved_torch = sys.modules.pop("torch", None)
+    try:
+        RTX3070VRAMStageManager._clear_torch_cache()
+        assert "torch" not in sys.modules
+    finally:
+        if saved_torch is not None:
+            sys.modules["torch"] = saved_torch
+
+    # 3. backend="auto" always resolves to video_frame even if sana_sprint is available & cached
+    monkeypatch.setattr(
+        thumb_mod,
+        "detect_thumbnail_backends",
+        lambda *_a, **_kw: {
+            "video_frame": {
+                "id": "video_frame",
+                "available": True,
+                "cuda_ready": True,
+                "cached": True,
+                "license": "Apache-2.0",
+                "label": "vf",
+                "vram_gb": 0.0,
+            },
+            "sana_sprint": {
+                "id": "sana_sprint",
+                "available": True,
+                "cuda_ready": True,
+                "cached": True,
+                "license": "Apache-2.0",
+                "label": "sana",
+                "vram_gb": 3.5,
+            },
+            "flux_schnell_nf4": {
+                "id": "flux_schnell_nf4",
+                "available": True,
+                "cuda_ready": True,
+                "cached": False,
+                "license": "Apache-2.0",
+                "label": "flux",
+                "vram_gb": 6.2,
+            },
+        },
+    )
+
+    src = tmp_settings.media_roots[0] / "pack_reuse.mov"
+    src.write_bytes(b"mov-data")
+    proj = client.post("/api/projects", json={"name": "PackReuse", "archetype": "code-screen"}).json()
+    pid = proj["id"]
+    client.post(f"/api/projects/{pid}/scan", json={"paths": [str(src)]})
+
+    auto_res = client.post(
+        f"/api/projects/{pid}/thumbnail/regenerate",
+        json={"backend": "auto", "platform": "youtube"},
+    )
+    assert auto_res.status_code == 200
+    assert auto_res.json()["backend_used"] == "video_frame"
+
+    # 4. Social Pack with mixed orientations calls Ollama once & Diffusers once per orientation
+    llm_calls = 0
+    orig_plan = client.app.state.llm_provider.plan_thumbnail  # type: ignore[attr-defined]
+
+    async def _spy_plan(**kwargs: object) -> dict[str, object]:
+        nonlocal llm_calls
+        llm_calls += 1
+        return await orig_plan(**kwargs)  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(client.app.state.llm_provider, "plan_thumbnail", _spy_plan)  # type: ignore[attr-defined]
+
+    diff_sizes: list[tuple[int, int]] = []
+
+    def _spy_diffusers(*, width: int, height: int, **_kw: object) -> Image.Image:
+        diff_sizes.append((width, height))
+        return Image.new("RGB", (width, height), (30, 60, 120))
+
+    monkeypatch.setattr(thumb_mod, "_run_diffusers_thumbnail_sync", _spy_diffusers)
+
+    pack_res = client.post(
+        f"/api/projects/{pid}/thumbnail/regenerate",
+        json={
+            "platforms": ["youtube", "linkedin_feed", "twitch_vod", "x_twitter", "shorts_reels"],
+            "backend": "sana_sprint",
+            "style": "auto",
+            "format": "jpg",
+            "use_ai_prompt": True,
+        },
+    )
+    assert pack_res.status_code == 200
+    assert llm_calls == 1
+    assert sorted(diff_sizes) == [(576, 1024), (1024, 576)]
+    assert len(pack_res.json()["items"]) == 5
+
+    # 5. RenderJob(job_type="thumbnail") is finalized as completed so DELETE succeeds (200, not 409)
+    with Session(client.app.state.engine) as session:  # type: ignore[attr-defined]
+        thumb_jobs = list(
+            session.exec(
+                select(RenderJob).where(RenderJob.project_id == pid, RenderJob.job_type == "thumbnail")
+            ).all()
+        )
+    assert len(thumb_jobs) == 2
+    assert all(j.status == "completed" for j in thumb_jobs)
+    assert client.delete(f"/api/projects/{pid}?delete_exports=true").status_code == 200

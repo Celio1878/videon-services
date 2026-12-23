@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -55,9 +56,10 @@ class RTX3070VRAMStageManager:
 
     @staticmethod
     def _clear_torch_cache() -> None:
+        torch = sys.modules.get("torch")
+        if torch is None:
+            return
         try:
-            import torch
-
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
         except Exception:  # noqa: BLE001

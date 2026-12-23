@@ -100,7 +100,7 @@ def test_gym_workout_multiclip_bgm_pipeline_and_export(
     assert len(clip_asset_ids) == 2
     assert bgm_asset["id"] not in clip_asset_ids
     assert any(c["reason"] == "rest_gap" for c in tl["cuts"])
-    assert any(o["title"] == "SET 01" and o["kind"] == "lower-third" for o in tl["overlays"])
+    assert any(o["title"] in ("SET 01", "SÉRIE 01") and o["kind"] == "lower-third" for o in tl["overlays"])
 
     shorts = client.get(f"/api/projects/{proj['id']}/shorts").json()
     assert len(shorts) >= 2

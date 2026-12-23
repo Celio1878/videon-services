@@ -6,6 +6,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from app.core.languages import (
+    AdrDubLanguageLiteral,
+    AdrDubModeLiteral,
+    LanguageCodeLiteral,
+    LanguageHintLiteral,
+)
+
 ArchetypeLiteral = Literal[
     "gaming",
     "code-screen",
@@ -40,6 +47,34 @@ class HealthResponse(BaseModel):
     version: str
 
 
+class LanguageSpecResponse(BaseModel):
+    code: str
+    iso639_2: str
+    whisper_code: str
+    label_en: str
+    label_native: str
+    is_cjk: bool
+    ass_font_name: str
+    kokoro_supported: bool
+    piper_supported: bool
+    tts_ready_engine: str
+
+
+class ProjectLanguagesUpdateRequest(BaseModel):
+    primary_language: LanguageHintLiteral | None = None
+    target_languages: list[LanguageCodeLiteral] = Field(default_factory=list)
+
+
+class TranslateRequest(BaseModel):
+    target_languages: list[LanguageCodeLiteral] = Field(min_length=1, max_length=8)
+    overwrite: bool = False
+
+
+class CaptionCueUpdateRequest(BaseModel):
+    language: LanguageCodeLiteral
+    text: str = Field(min_length=1, max_length=400)
+
+
 class ReadyResponse(BaseModel):
     status: str
     sqlite: dict[str, Any]
@@ -51,13 +86,16 @@ class ReadyResponse(BaseModel):
     lan_mode: bool
     supported_archetypes: list[str] = Field(default_factory=list)
     supported_luts: list[str] = Field(default_factory=list)
+    supported_languages: list[str] = Field(default_factory=list)
+    tts_languages: dict[str, str] = Field(default_factory=dict)
     default_resolution: str = "1080p60"
 
 
 class ProjectCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=140)
     archetype: ArchetypeLiteral = "code-screen"
-    primary_language: Literal["auto", "pt-BR", "en"] = "auto"
+    primary_language: LanguageHintLiteral = "auto"
+    target_languages: list[LanguageCodeLiteral] = Field(default_factory=list)
     target_resolution: Literal["1080p60", "1440p60"] = "1080p60"
 
 
@@ -66,6 +104,8 @@ class ProjectResponse(BaseModel):
     name: str
     archetype: str
     primary_language: str
+    target_languages: list[str] = Field(default_factory=list)
+    export_dirs: list[str] = Field(default_factory=list)
     target_resolution: str
     active_revision_id: str | None
     postprod_config: dict[str, Any]
@@ -153,7 +193,8 @@ class SyncResultItem(BaseModel):
 
 class DirectRequest(BaseModel):
     archetype: ArchetypeLiteral | None = None
-    language_hint: Literal["auto", "pt-BR", "en"] = "auto"
+    language_hint: LanguageHintLiteral = "auto"
+    target_languages: list[LanguageCodeLiteral] | None = None
     whisper_model: Literal["auto", "small", "medium", "large-v3-turbo"] = "auto"
     tech_glossary: list[str] | None = None
 
@@ -172,6 +213,7 @@ class TimelineEditRequest(BaseModel):
         "set_speed",
         "set_transition",
         "add_overlay",
+        "update_overlay",
         "delete_overlay",
     ]
     word_ids: list[str] = Field(default_factory=list)
@@ -195,6 +237,7 @@ class TimelineEditRequest(BaseModel):
     overlay_body: str | None = Field(default=None, max_length=240)
     overlay_start_ms: int | None = Field(default=None, ge=0)
     overlay_end_ms: int | None = Field(default=None, ge=0)
+    overlay_language: LanguageHintLiteral | None = None
 
 
 class PostProdUpdateRequest(BaseModel):
@@ -221,7 +264,9 @@ class PostProdUpdateRequest(BaseModel):
     upscaler: Literal["lanczos_cas", "real_esrgan"] = "lanczos_cas"
     interpolate_60fps: bool = False
     webcam_matting: Literal["off", "blur", "cutout"] = "off"
-    adr_dub_language: Literal["off", "pt-BR", "en"] = "off"
+    adr_dub_language: AdrDubLanguageLiteral = "off"
+    adr_dub_mode: AdrDubModeLiteral = "replace_voice"
+    adr_voice: str | None = None
 
 
 class ShortCreateRequest(BaseModel):
@@ -250,6 +295,9 @@ class ExportRequest(BaseModel):
     export_mlt: bool = True
     prepare_resolve_linux_dnxhr: bool = False
     burn_captions: bool = True
+    caption_language: LanguageHintLiteral = "auto"
+    export_languages: list[LanguageCodeLiteral] | None = None
+    dub_languages: list[LanguageCodeLiteral] | None = None
 
 
 class JobResponse(BaseModel):
@@ -284,6 +332,7 @@ class ThumbnailBackendInfo(BaseModel):
     id: str
     available: bool
     cuda_ready: bool
+    cached: bool = False
     license: str
     label: str
     vram_gb: float = 0.0
@@ -408,6 +457,7 @@ class ThumbnailRegenerateRequest(BaseModel):
     enhance_frame: bool = True
     overlay_text: bool = True
     use_ai_prompt: bool = True
+    language: LanguageHintLiteral = "auto"
     output_dir: str | None = None
 
 
@@ -439,6 +489,7 @@ class ProjectDeleteResponse(BaseModel):
     deleted_jobs: int
     deleted_scratch_files: int
     deleted_exports_dir: bool
+    deleted_export_paths: list[str] = Field(default_factory=list)
 
 
 class AssetDeleteResponse(BaseModel):

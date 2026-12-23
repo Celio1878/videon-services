@@ -35,6 +35,8 @@ class Project(SQLModel, table=True):
     name: str
     archetype: str = Field(default="code-screen", index=True)
     primary_language: str = Field(default="auto")
+    target_languages_json: str = Field(default="[]")
+    director_metadata_json: str = Field(default="{}")
     target_resolution: str = Field(default="1080p60")
     active_revision_id: str | None = None
     redo_stack_json: str = Field(default="[]")
@@ -153,6 +155,7 @@ class CaptionCue(SQLModel, table=True):
     end_ms: int
     text: str
     translated_text: str | None = None
+    translations_json: str = Field(default="{}")
     words_json: str = "[]"
 
 
@@ -166,6 +169,7 @@ class OverlayElement(SQLModel, table=True):
     end_ms: int
     title: str
     payload_json: str = "{}"
+    translations_json: str = Field(default="{}")
     rendered_png_path: str | None = None
 
 

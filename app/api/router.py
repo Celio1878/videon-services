@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import secrets
@@ -9,15 +10,25 @@ import shutil
 import tempfile
 from collections import Counter
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response, StreamingResponse
+from PIL import Image as _PILImage
 from sqlmodel import Session, select
 
 from app.audio.mastering import AudioMasteringConfig, build_master_audio_filter
 from app.color.grading import ColorGradeConfig, ensure_cube_lut_file
+from app.core.languages import (
+    format_set_title,
+    format_step_title,
+    get_language_spec,
+    humanize_media_stem,
+    list_language_specs,
+    normalize_language_code,
+)
 from app.core.security import (
     build_pairing_qr_svg,
     generate_lan_secret,
@@ -25,6 +36,7 @@ from app.core.security import (
     sign_device_token,
 )
 from app.export.nle import export_fcpxml, export_mlt, export_otio, write_delivery_manifest
+from app.extras import thumbnails as thumb_mod
 from app.extras.enhancers import (
     extract_video_frame_for_thumbnail,
     run_frame_interpolation_stage,
@@ -35,10 +47,10 @@ from app.extras.enhancers import (
 from app.extras.thumbnails import (
     DEFAULT_STYLE_BY_ARCHETYPE,
     DEFAULT_THEME_BY_ARCHETYPE,
+    SOCIAL_PLATFORMS,
     ThumbnailPlatformId,
     build_thumbnail_presets_payload,
     composite_social_thumbnail,
-    detect_thumbnail_backends,
     extract_smart_keyframes,
     regenerate_project_thumbnail,
     resolve_concrete_style,
@@ -54,8 +66,10 @@ from app.ingest.proxy import ScratchCacheManager, generate_scrub_proxy_and_wavef
 from app.ingest.scanner import scan_media_assets
 from app.ingest.sync import compute_audio_lag_ms, extract_mono_wav_for_sync, read_mono_wav_float32
 from app.jobs.queue import JobCancelledError
+from app.llm.ollama import LocalizedDirectorCopy, LocalizedOverlayText
 from app.models.dto import (
     AssetDeleteResponse,
+    CaptionCueUpdateRequest,
     DirectRequest,
     ExportArtifactItem,
     ExportArtifactListResponse,
@@ -63,6 +77,7 @@ from app.models.dto import (
     ExportDirectoryItem,
     ExportRequest,
     JobResponse,
+    LanguageSpecResponse,
     MediaAssetResponse,
     MediaBrowseFile,
     MediaBrowseResponse,
@@ -73,6 +88,7 @@ from app.models.dto import (
     PostProdUpdateRequest,
     ProjectCreateRequest,
     ProjectDeleteResponse,
+    ProjectLanguagesUpdateRequest,
     ProjectResponse,
     RecipeSummaryResponse,
     ShortCreateRequest,
@@ -89,6 +105,7 @@ from app.models.dto import (
     ThumbnailRegenerateResponse,
     ThumbnailVariantItem,
     TimelineEditRequest,
+    TranslateRequest,
 )
 from app.models.schema import (
     AudioStream,
@@ -159,12 +176,59 @@ def _default_postprod_json(archetype: str) -> str:
     return PostProdUpdateRequest(**build_default_postprod_dict(archetype)).model_dump_json()
 
 
-def _project_to_dto(p: Project) -> ProjectResponse:
+def _collect_project_export_dirs(
+    session: Session | None,
+    settings: Any | None,
+    project_id: str,
+) -> list[str]:
+    if session is None or settings is None:
+        return []
+    dirs: list[str] = []
+    default_dir = (settings.export_dir / project_id).resolve()
+    if default_dir.is_dir():
+        dirs.append(str(default_dir))
+    jobs = session.exec(
+        select(RenderJob).where(
+            RenderJob.project_id == project_id,
+            RenderJob.job_type == "export",
+        )
+    ).all()
+    for job in jobs:
+        if not job.result_json:
+            continue
+        try:
+            raw_dir = json.loads(job.result_json).get("delivery_dir")
+            if isinstance(raw_dir, str) and raw_dir.strip():
+                resolved = str(Path(raw_dir).resolve())
+                if Path(resolved).is_dir() and resolved not in dirs:
+                    dirs.append(resolved)
+        except Exception:  # noqa: BLE001
+            continue
+    return dirs
+
+
+def _parse_target_languages(raw_json: str | None) -> list[str]:
+    try:
+        parsed = json.loads(raw_json or "[]")
+        if isinstance(parsed, list):
+            return [normalize_language_code(x) for x in parsed if isinstance(x, str) and x.strip()]
+    except Exception:  # noqa: BLE001
+        pass
+    return []
+
+
+def _project_to_dto(
+    p: Project,
+    session: Session | None = None,
+    settings: Any | None = None,
+) -> ProjectResponse:
     return ProjectResponse(
         id=p.id,
         name=p.name,
         archetype=p.archetype,
         primary_language=p.primary_language,
+        target_languages=_parse_target_languages(getattr(p, "target_languages_json", "[]")),
+        export_dirs=_collect_project_export_dirs(session, settings, p.id),
         target_resolution=p.target_resolution,
         active_revision_id=p.active_revision_id,
         postprod_config=json.loads(p.postprod_config_json or "{}"),
@@ -232,36 +296,67 @@ async def get_recipes() -> list[RecipeSummaryResponse]:
     return [RecipeSummaryResponse(**item) for item in list_recipe_summaries()]
 
 
+@router.get("/api/languages", response_model=list[LanguageSpecResponse], tags=["system"])
+async def get_languages(request: Request) -> list[LanguageSpecResponse]:
+    readiness = request.app.state.tts_router.readiness()
+    return [LanguageSpecResponse(**item) for item in list_language_specs(readiness)]
+
+
 @router.get("/api/projects", response_model=list[ProjectResponse], tags=["projects"])
 async def list_projects(request: Request) -> list[ProjectResponse]:
+    settings = request.app.state.settings
     with Session(request.app.state.engine) as session:
         rows = list(session.exec(select(Project)).all())
-        return [_project_to_dto(p) for p in rows]
+        return [_project_to_dto(p, session, settings) for p in rows]
 
 
 @router.post("/api/projects", response_model=ProjectResponse, status_code=201, tags=["projects"])
 async def create_project(payload: ProjectCreateRequest, request: Request) -> ProjectResponse:
+    settings = request.app.state.settings
     with Session(request.app.state.engine) as session:
+        targets = list(dict.fromkeys(payload.target_languages))
         proj = Project(
             name=payload.name,
             archetype=payload.archetype,
             primary_language=payload.primary_language,
+            target_languages_json=json.dumps(targets),
             target_resolution=payload.target_resolution,
             postprod_config_json=_default_postprod_json(payload.archetype),
         )
         session.add(proj)
         session.commit()
         session.refresh(proj)
-        return _project_to_dto(proj)
+        return _project_to_dto(proj, session, settings)
 
 
 @router.get("/api/projects/{project_id}", response_model=ProjectResponse, tags=["projects"])
 async def get_project(project_id: str, request: Request) -> ProjectResponse:
+    settings = request.app.state.settings
     with Session(request.app.state.engine) as session:
         proj = session.get(Project, project_id)
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found")
-        return _project_to_dto(proj)
+        return _project_to_dto(proj, session, settings)
+
+
+@router.patch("/api/projects/{project_id}/languages", response_model=ProjectResponse, tags=["projects"])
+async def update_project_languages(
+    project_id: str,
+    payload: ProjectLanguagesUpdateRequest,
+    request: Request,
+) -> ProjectResponse:
+    settings = request.app.state.settings
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        if payload.primary_language is not None:
+            proj.primary_language = payload.primary_language
+        proj.target_languages_json = json.dumps(list(dict.fromkeys(payload.target_languages)))
+        session.add(proj)
+        session.commit()
+        session.refresh(proj)
+        return _project_to_dto(proj, session, settings)
 
 
 def _walk_media_root(root: Path, resolved_root: Path, *, max_depth: int = 3) -> list[MediaBrowseFile]:
@@ -487,6 +582,15 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
                 proj.postprod_config_json = _default_postprod_json(payload.archetype)
             session.add(proj)
             session.commit()
+        if payload.target_languages is not None:
+            proj.target_languages_json = json.dumps(list(dict.fromkeys(payload.target_languages)))
+            session.add(proj)
+            session.commit()
+        requested_targets = (
+            list(dict.fromkeys(payload.target_languages))
+            if payload.target_languages is not None
+            else _parse_target_languages(getattr(proj, "target_languages_json", "[]"))
+        )
         assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
         if not assets:
             raise HTTPException(status_code=400, detail="Scan at least one media asset before running AI Director")
@@ -680,14 +784,267 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
         await queue.record_stage(
             job.id,
             stage_name="rough_cut",
-            progress_pct=98.0,
+            progress_pct=90.0,
             vram_used_gb=0.0,
             output={"revision_id": rev.id},
         )
+        # Stage 5 (optional): Batched Ollama translation for configured target_languages
+        if requested_targets:
+            await queue.start_stage(job.id, stage_name="translate_cues", progress_pct=92.0, vram_used_gb=5.8)
+            async with vram.stage("translate_cues", estimated_vram_gb=5.8, unload_cb=llm_provider.unload):
+                with Session(request.app.state.engine) as session:
+                    cues_db = sorted(
+                        session.exec(select(CaptionCue).where(CaptionCue.project_id == project_id)).all(),
+                        key=lambda c: (c.start_ms, c.end_ms),
+                    )
+                    ovs_db = list(
+                        session.exec(select(OverlayElement).where(OverlayElement.revision_id == rev.id)).all()
+                    )
+                    src_lang_val = cues_db[0].language if cues_db else normalize_language_code(stt_res.language)
+                    base_copy = LocalizedDirectorCopy(
+                        summary=meta.get("summary_en") or meta.get("summary_pt") or "",
+                        seo_titles=list(meta.get("seo_titles_en") or meta.get("seo_titles_pt") or []),
+                        overlays=[
+                            LocalizedOverlayText(
+                                index=oi,
+                                title=ov.title,
+                                body=str(json.loads(ov.payload_json or "{}").get("body", "")),
+                            )
+                            for oi, ov in enumerate(ovs_db)
+                        ],
+                    )
+                    cue_pairs = [(ci, c.text) for ci, c in enumerate(cues_db)]
+                    loc_meta, loc_cues = await llm_provider.translate_cues_and_metadata(
+                        source_language=src_lang_val,
+                        target_languages=requested_targets,
+                        cues=cue_pairs,
+                        base_copy=base_copy,
+                    )
+                    for ci, cue_row in enumerate(cues_db):
+                        try:
+                            tr_map = json.loads(getattr(cue_row, "translations_json", "{}") or "{}")
+                        except Exception:  # noqa: BLE001
+                            tr_map = {}
+                        for tl, tl_map in loc_cues.items():
+                            if ci in tl_map and tl_map[ci].strip():
+                                tr_map[tl] = tl_map[ci].strip()
+                        cue_row.translations_json = json.dumps(tr_map, ensure_ascii=False)
+                        if "en" in tr_map and cue_row.language != "en":
+                            cue_row.translated_text = tr_map["en"]
+                        elif "pt-BR" in tr_map and cue_row.language != "pt-BR":
+                            cue_row.translated_text = tr_map["pt-BR"]
+                        session.add(cue_row)
+
+                    for oi, ov_row in enumerate(ovs_db):
+                        try:
+                            ov_tr = json.loads(getattr(ov_row, "translations_json", "{}") or "{}")
+                        except Exception:  # noqa: BLE001
+                            ov_tr = {}
+                        for tl, copy_obj in loc_meta.items():
+                            if tl in ov_tr and archetype_val in ("gym-workout", "maintenance", "music"):
+                                continue
+                            match_ov = next((x for x in copy_obj.overlays if x.index == oi), None)
+                            if match_ov is not None:
+                                ov_tr[tl] = {"title": match_ov.title, "body": match_ov.body}
+                        ov_row.translations_json = json.dumps(ov_tr, ensure_ascii=False)
+                        session.add(ov_row)
+
+                    proj_row = session.get(Project, project_id)
+                    if proj_row is not None:
+                        try:
+                            dm = json.loads(getattr(proj_row, "director_metadata_json", "{}") or "{}")
+                        except Exception:  # noqa: BLE001
+                            dm = {}
+                        loc_dict = dm.get("localized") if isinstance(dm.get("localized"), dict) else {}
+                        for tl, copy_obj in loc_meta.items():
+                            loc_dict[tl] = copy_obj.model_dump()
+                        dm["localized"] = loc_dict
+                        proj_row.director_metadata_json = json.dumps(dm, ensure_ascii=False)
+                        session.add(proj_row)
+                    session.commit()
+            await queue.record_stage(
+                job.id,
+                stage_name="translate_cues",
+                progress_pct=98.0,
+                vram_used_gb=5.8,
+                output={"languages": requested_targets},
+            )
         return {"revision_id": rev.id, "peak_vram_gb": vram.peak_vram_gb, "metadata": meta}
 
     completed = await queue.run_job(job.id, _execute)
     return _job_to_dto(completed)
+
+
+@router.post("/api/projects/{project_id}/translate", response_model=JobResponse, tags=["director"])
+async def translate_project(project_id: str, payload: TranslateRequest, request: Request) -> JobResponse:
+    vram = request.app.state.vram_manager
+    queue = request.app.state.job_queue
+    llm_provider = request.app.state.llm_provider
+
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        if not proj.active_revision_id:
+            raise HTTPException(status_code=400, detail="Run AI Director before translating")
+        active_rev_id = proj.active_revision_id
+        proj_archetype = proj.archetype
+        merged_targets = list(
+            dict.fromkeys(
+                [*_parse_target_languages(getattr(proj, "target_languages_json", "[]")), *payload.target_languages]
+            )
+        )
+        proj.target_languages_json = json.dumps(merged_targets)
+        session.add(proj)
+        session.commit()
+
+    targets = list(dict.fromkeys(payload.target_languages))
+    job = queue.create_job(project_id, "translate")
+
+    async def _run_translate() -> dict[str, Any]:
+        await queue.start_stage(job.id, stage_name="translate_cues", progress_pct=15.0, vram_used_gb=5.8)
+        updated_cues = 0
+        async with vram.stage("translate_cues", estimated_vram_gb=5.8, unload_cb=llm_provider.unload):
+            with Session(request.app.state.engine) as session:
+                cues_db = sorted(
+                    session.exec(select(CaptionCue).where(CaptionCue.project_id == project_id)).all(),
+                    key=lambda c: (c.start_ms, c.end_ms),
+                )
+                ovs_db = list(
+                    session.exec(select(OverlayElement).where(OverlayElement.revision_id == active_rev_id)).all()
+                )
+                proj_row = session.get(Project, project_id)
+                assert proj_row is not None
+                src_lang = (
+                    cues_db[0].language
+                    if cues_db
+                    else (
+                        normalize_language_code(proj_row.primary_language)
+                        if proj_row.primary_language != "auto"
+                        else "en"
+                    )
+                )
+                try:
+                    dm = json.loads(getattr(proj_row, "director_metadata_json", "{}") or "{}")
+                except Exception:  # noqa: BLE001
+                    dm = {}
+                base_copy = LocalizedDirectorCopy(
+                    summary=str(dm.get("summary_en") or dm.get("summary_pt") or ""),
+                    seo_titles=list(dm.get("seo_titles_en") or dm.get("seo_titles_pt") or []),
+                    overlays=[
+                        LocalizedOverlayText(
+                            index=oi,
+                            title=ov.title,
+                            body=str(json.loads(ov.payload_json or "{}").get("body", "")),
+                        )
+                        for oi, ov in enumerate(ovs_db)
+                    ],
+                )
+                cue_pairs = [(ci, c.text) for ci, c in enumerate(cues_db)]
+                loc_meta, loc_cues = await llm_provider.translate_cues_and_metadata(
+                    source_language=src_lang,
+                    target_languages=targets,
+                    cues=cue_pairs,
+                    base_copy=base_copy,
+                )
+                for ci, cue_row in enumerate(cues_db):
+                    try:
+                        tr_map = json.loads(getattr(cue_row, "translations_json", "{}") or "{}")
+                    except Exception:  # noqa: BLE001
+                        tr_map = {}
+                    for tl, tl_map in loc_cues.items():
+                        if ci in tl_map and tl_map[ci].strip() and (payload.overwrite or tl not in tr_map):
+                            tr_map[tl] = tl_map[ci].strip()
+                            updated_cues += 1
+                    cue_row.translations_json = json.dumps(tr_map, ensure_ascii=False)
+                    if "en" in tr_map and cue_row.language != "en":
+                        cue_row.translated_text = tr_map["en"]
+                    elif "pt-BR" in tr_map and cue_row.language != "pt-BR":
+                        cue_row.translated_text = tr_map["pt-BR"]
+                    session.add(cue_row)
+
+                for oi, ov_row in enumerate(ovs_db):
+                    try:
+                        ov_tr = json.loads(getattr(ov_row, "translations_json", "{}") or "{}")
+                    except Exception:  # noqa: BLE001
+                        ov_tr = {}
+                    for tl in targets:
+                        if not payload.overwrite and tl in ov_tr:
+                            continue
+                        if proj_archetype == "gym-workout":
+                            ov_tr[tl] = {
+                                "title": format_set_title(oi + 1, tl),
+                                "body": humanize_media_stem(
+                                    str(json.loads(ov_row.payload_json or "{}").get("body", ""))
+                                ),
+                            }
+                        elif proj_archetype == "maintenance":
+                            ov_tr[tl] = {
+                                "title": format_step_title(oi + 1, tl),
+                                "body": str(json.loads(ov_row.payload_json or "{}").get("body", "")),
+                            }
+                        elif proj_archetype == "music":
+                            ov_tr[tl] = {
+                                "title": ov_row.title,
+                                "body": get_language_spec(tl).live_session_label,
+                            }
+                        elif tl in loc_meta:
+                            match_ov = next((x for x in loc_meta[tl].overlays if x.index == oi), None)
+                            if match_ov is not None:
+                                ov_tr[tl] = {"title": match_ov.title, "body": match_ov.body}
+                    ov_row.translations_json = json.dumps(ov_tr, ensure_ascii=False)
+                    session.add(ov_row)
+
+                loc_dict = dm.get("localized") if isinstance(dm.get("localized"), dict) else {}
+                for tl, copy_obj in loc_meta.items():
+                    loc_dict[tl] = copy_obj.model_dump()
+                dm["localized"] = loc_dict
+                proj_row.director_metadata_json = json.dumps(dm, ensure_ascii=False)
+                session.add(proj_row)
+                session.commit()
+
+        await queue.record_stage(
+            job.id,
+            stage_name="translate_cues",
+            progress_pct=100.0,
+            vram_used_gb=5.8,
+            output={"languages": targets, "updated_cues": updated_cues},
+        )
+        return {"languages": targets, "updated_cues": updated_cues}
+
+    completed = await queue.run_job(job.id, _run_translate)
+    return _job_to_dto(completed)
+
+
+@router.patch("/api/projects/{project_id}/cues/{cue_id}", tags=["timeline"])
+async def update_caption_cue(
+    project_id: str,
+    cue_id: str,
+    payload: CaptionCueUpdateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    with Session(request.app.state.engine) as session:
+        cue = session.get(CaptionCue, cue_id)
+        if not cue or cue.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Caption cue not found")
+        clean_text = payload.text.strip()
+        if payload.language == cue.language:
+            cue.text = clean_text
+        else:
+            try:
+                tr_map = json.loads(getattr(cue, "translations_json", "{}") or "{}")
+                if not isinstance(tr_map, dict):
+                    tr_map = {}
+            except Exception:  # noqa: BLE001
+                tr_map = {}
+            tr_map[payload.language] = clean_text
+            cue.translations_json = json.dumps(tr_map, ensure_ascii=False)
+            if payload.language in ("en", "pt-BR"):
+                cue.translated_text = clean_text
+        session.add(cue)
+        session.commit()
+        session.refresh(cue)
+        return cue.model_dump()
 
 
 @router.get("/api/projects/{project_id}/timeline", tags=["timeline"])
@@ -904,7 +1261,26 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             ).all()
         )
         post_cfg = PostProdUpdateRequest.model_validate(json.loads(proj.postprod_config_json or "{}"))
+        target_langs_saved = _parse_target_languages(getattr(proj, "target_languages_json", "[]"))
+        try:
+            director_meta = json.loads(getattr(proj, "director_metadata_json", "{}") or "{}")
+        except Exception:  # noqa: BLE001
+            director_meta = {}
         session.expunge_all()
+
+    tts_router = request.app.state.tts_router
+    requested_dub_langs: list[str] = []
+    if payload.dub_languages:
+        requested_dub_langs = [normalize_language_code(x) for x in dict.fromkeys(payload.dub_languages)]
+    elif post_cfg.adr_dub_language != "off":
+        requested_dub_langs = [normalize_language_code(post_cfg.adr_dub_language)]
+
+    # Fail fast BEFORE creating/running heavy FFmpeg render if a requested dub language has no local TTS engine
+    for dl in requested_dub_langs:
+        try:
+            tts_router.resolve_engine(dl)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     default_delivery_dir = (settings.export_dir / project_id).resolve()
     pre_existing_relpaths: set[str] = set()
@@ -951,34 +1327,19 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
         )
         await run_frame_interpolation_stage(vram, source_fps=primary_asset.fps, enabled=post_cfg.interpolate_60fps)
         await run_webcam_matting_stage(vram, mode=post_cfg.webcam_matting)
-        if post_cfg.adr_dub_language != "off":
-            import importlib.util as _imp_util
 
-            if _imp_util.find_spec("kokoro") is not None:
-                await synthesize_adr_voiceover_stage(
-                    vram,
-                    language=post_cfg.adr_dub_language,
-                    text=" ".join(c.text for c in cues[:3]),
-                    out_wav_path=delivery_dir / f"adr_{post_cfg.adr_dub_language}.wav",
-                )
-
-        # Render graphics, LUTs, subtitles, thumbnails
         canvas_w, canvas_h = (2560, 1440) if payload.preset == "1440p60" else (1920, 1080)
         lut_path = ensure_cube_lut_file(delivery_dir / "luts", post_cfg.lut_name)
-        overlay_png_specs: list[tuple[Path, int, int]] = []
-        for ov in overlays:
-            _svg_p, png_p = render_overlay_card_assets(
-                ov,
-                out_dir=delivery_dir / "overlays",
-                canvas_width=canvas_w,
-                canvas_height=canvas_h,
-            )
-            overlay_png_specs.append((png_p, ov.start_ms, ov.end_ms))
 
         subs_dir = delivery_dir / "subtitles"
         subs_dir.mkdir(parents=True, exist_ok=True)
         timeline_cues = remap_cues_to_clips(cues, clips)
-        subs_map = build_subtitle_files(timeline_cues)
+        primary_lang = timeline_cues[0].language if timeline_cues else (cues[0].language if cues else "pt-BR")
+        export_lang_list = [normalize_language_code(x) for x in (payload.export_languages or [])]
+        all_sub_langs = list(
+            dict.fromkeys([primary_lang, "pt-BR", "en", *target_langs_saved, *export_lang_list, *requested_dub_langs])
+        )
+        subs_map = build_subtitle_files(timeline_cues, languages=all_sub_langs)
         for lang_code, pair in subs_map.items():
             (subs_dir / f"{lang_code}.srt").write_text(pair["srt"], encoding="utf-8")
             (subs_dir / f"{lang_code}.vtt").write_text(pair["vtt"], encoding="utf-8")
@@ -1003,8 +1364,49 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 encoding="utf-8",
             )
 
-        primary_lang = timeline_cues[0].language if timeline_cues else (cues[0].language if cues else "pt-BR")
-        ass_burn = subs_dir / f"{primary_lang}.ass"
+        active_caption_lang = (
+            normalize_language_code(payload.caption_language) if payload.caption_language != "auto" else primary_lang
+        )
+
+        # Render overlay cards for active caption language
+        overlay_png_specs: list[tuple[Path, int, int]] = []
+        for ov in overlays:
+            _svg_p, png_p = render_overlay_card_assets(
+                ov,
+                out_dir=delivery_dir / "overlays",
+                canvas_width=canvas_w,
+                canvas_height=canvas_h,
+                language=active_caption_lang,
+            )
+            overlay_png_specs.append((png_p, ov.start_ms, ov.end_ms))
+
+        # Synthesize real cue-synced dub tracks inside VRAM barrier
+        dub_wav_tracks: list[tuple[str, Path]] = []
+        est_total_ms = max(
+            1000,
+            sum(
+                max(100, int(round((c.source_out_ms - c.source_in_ms) / max(0.25, float(getattr(c, "speed", 1.0))))))
+                for c in clips
+                if c.source_out_ms > c.source_in_ms
+            ),
+        )
+        for dl in requested_dub_langs:
+            dub_out_wav = delivery_dir / f"adr_{dl}.wav"
+            wav_res = await synthesize_adr_voiceover_stage(
+                vram,
+                language=dl,
+                text=" ".join(c.text for c in timeline_cues[:3]),
+                out_wav_path=dub_out_wav,
+                tts_router=tts_router,
+                cues=timeline_cues,
+                runner=runner,
+                total_duration_ms=est_total_ms,
+                voice=post_cfg.adr_voice,
+            )
+            if wav_res is not None:
+                dub_wav_tracks.append((dl, wav_res))
+
+        ass_burn = subs_dir / f"{active_caption_lang}.ass"
         has_dialogues = ass_burn.exists() and "Dialogue:" in ass_burn.read_text(encoding="utf-8")
         burn_ass = ass_burn if (payload.burn_captions and has_dialogues) else None
         master_out = delivery_dir / f"longform_{payload.preset}.mp4"
@@ -1087,6 +1489,9 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             pip_corner=ordered_clips[0].pip_corner if ordered_clips else "bottom-right",
             pip_offset_ms=pip_offset_val,
             pip_has_audio=pip_has_audio_val,
+            dub_audio_tracks=tuple(dub_wav_tracks),
+            dub_mix_mode=post_cfg.adr_dub_mode,
+            source_language=primary_lang,
         )
         has_transitions = any(cs.transition_type in ("crossfade", "fadeblack") for cs in clip_specs[1:])
         has_speed_or_stab = (
@@ -1384,6 +1789,56 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             output={"otio": payload.export_otio, "fcpxml": payload.export_fcpxml, "mlt": payload.export_mlt},
         )
 
+        # Optional batch localized export pack (localized/<lang>/longform_<preset>_<lang>.mp4 + thumbnail)
+        localized_exports: list[str] = []
+        for batch_lang in export_lang_list:
+            loc_dir = delivery_dir / "localized" / batch_lang
+            loc_dir.mkdir(parents=True, exist_ok=True)
+            loc_ov_specs: list[tuple[Path, int, int]] = []
+            for ov in overlays:
+                _s_p, l_png = render_overlay_card_assets(
+                    ov,
+                    out_dir=loc_dir / "overlays",
+                    canvas_width=canvas_w,
+                    canvas_height=canvas_h,
+                    language=batch_lang,
+                )
+                loc_ov_specs.append((l_png, ov.start_ms, ov.end_ms))
+            loc_ass = subs_dir / f"{batch_lang}.ass"
+            loc_burn = (
+                loc_ass
+                if (payload.burn_captions and loc_ass.exists() and "Dialogue:" in loc_ass.read_text(encoding="utf-8"))
+                else None
+            )
+            loc_dub_tracks = tuple((dl, wp) for dl, wp in dub_wav_tracks if dl == batch_lang)
+            loc_out = loc_dir / f"longform_{payload.preset}_{batch_lang}.mp4"
+            loc_spec = RenderSpec(
+                **{
+                    **render_spec.__dict__,
+                    "output_path": loc_out,
+                    "burn_ass_path": loc_burn,
+                    "overlay_pngs": tuple(loc_ov_specs),
+                    "dub_audio_tracks": loc_dub_tracks,
+                    "dub_mix_mode": "replace_voice",
+                }
+            )
+            await _exec_ffmpeg(FFmpegFiltergraphBuilder.build_master_command(loc_spec, caps))
+            if not loc_out.exists():
+                loc_out.write_bytes(b"")
+            loc_res_label = "1440p 60fps" if payload.preset == "1440p60" else "1080p 60fps"
+            loc_thumb_img = composite_social_thumbnail(
+                base_img_obj,
+                headline=proj.name,
+                badge=f"VIDEON // {batch_lang.upper()}",
+                subheadline=f"{loc_res_label} · {get_language_spec(batch_lang).label_native}",
+                platform="youtube",
+                style=DEFAULT_STYLE_BY_ARCHETYPE.get(proj.archetype, "youtube_bold_impact"),
+                theme_id=DEFAULT_THEME_BY_ARCHETYPE.get(proj.archetype, "cinema_amber"),
+                language=batch_lang,
+            )
+            save_thumbnail_image(loc_thumb_img, loc_dir / f"thumb_{batch_lang}.png", fmt="png")
+            localized_exports.append(batch_lang)
+
         # Metadata JSON + SHA-256 manifest
         (delivery_dir / "metadata.json").write_text(
             json.dumps(
@@ -1392,10 +1847,18 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                     "name": proj.name,
                     "archetype": proj.archetype,
                     "preset": payload.preset,
+                    "primary_language": primary_lang,
+                    "caption_language": active_caption_lang,
+                    "subtitle_languages": all_sub_langs,
+                    "dub_languages": [dl for dl, _ in dub_wav_tracks],
+                    "dub_mix_mode": post_cfg.adr_dub_mode,
+                    "localized_exports": localized_exports,
+                    "localized": director_meta.get("localized", {}),
                     "upscaler": sr_plan.backend,
                     "audio_filter": build_master_audio_filter(audio_cfg, recipe_spec.audio_profile),
                 },
                 indent=2,
+                ensure_ascii=False,
             ),
             encoding="utf-8",
         )
@@ -1461,14 +1924,20 @@ def _resolve_project_delivery_dir(
 
 
 @router.get("/api/thumbnails/backends", response_model=ThumbnailBackendsResponse, tags=["export"])
-async def list_thumbnail_backends() -> ThumbnailBackendsResponse:
-    raw = detect_thumbnail_backends()
+async def list_thumbnail_backends(request: Request) -> ThumbnailBackendsResponse:
+    hf_home = request.app.state.settings.hf_home
+    try:
+        raw = thumb_mod.detect_thumbnail_backends(hf_home)
+    except TypeError:
+        raw = thumb_mod.detect_thumbnail_backends()
     return ThumbnailBackendsResponse(backends=[ThumbnailBackendInfo(**item) for item in raw.values()])
 
 
 @router.get("/api/thumbnails/presets", response_model=ThumbnailPresetsResponse, tags=["export"])
-async def list_thumbnail_presets() -> ThumbnailPresetsResponse:
-    return ThumbnailPresetsResponse.model_validate(build_thumbnail_presets_payload())
+async def list_thumbnail_presets(request: Request) -> ThumbnailPresetsResponse:
+    return ThumbnailPresetsResponse.model_validate(
+        build_thumbnail_presets_payload(request.app.state.settings.hf_home)
+    )
 
 
 @router.get(
@@ -1570,6 +2039,7 @@ async def regenerate_thumbnail(
     vram = request.app.state.vram_manager
     runner = request.app.state.media_runner
     llm_provider = request.app.state.llm_provider
+    queue = request.app.state.job_queue
 
     with Session(request.app.state.engine) as session:
         proj = session.get(Project, project_id)
@@ -1605,37 +2075,165 @@ async def regenerate_thumbnail(
     elif primary_asset is not None and primary_asset.duration_ms > 0:
         frame_dur_sec = max(1.0, primary_asset.duration_ms / 1000.0)
 
-    backdrop_jpg: Path | None = None
-    secondary_jpg: Path | None = None
-    if frame_source is not None:
-        backdrop_jpg = await extract_video_frame_for_thumbnail(
-            frame_source,
-            thumbs_dir / "_frame.jpg",
-            runner,
-            timestamp_sec=max(0.1, frame_dur_sec * payload.frame_pct),
-            is_hdr=frame_is_hdr,
-        )
-        if payload.secondary_frame_pct is not None:
-            secondary_jpg = await extract_video_frame_for_thumbnail(
-                frame_source,
-                thumbs_dir / "_frame_b.jpg",
-                runner,
-                timestamp_sec=max(0.1, frame_dur_sec * payload.secondary_frame_pct),
-                is_hdr=frame_is_hdr,
-            )
-
     requested_platforms: list[ThumbnailPlatformId] = (
         list(dict.fromkeys(payload.platforms)) if payload.platforms else [payload.platform]
     )
+    primary_platform: ThumbnailPlatformId = (
+        "youtube" if "youtube" in requested_platforms else requested_platforms[0]
+    )
+    primary_style = resolve_concrete_style(payload.style, platform=primary_platform, archetype=proj.archetype)
+    primary_plat_spec = SOCIAL_PLATFORMS.get(primary_platform, SOCIAL_PLATFORMS["youtube"])
     transcript_snippet = " ".join(c.text for c in cues[:8])
     preset_label = "1440p 60fps" if proj.target_resolution == "1440p60" else "1080p 60fps"
     ext = payload.format
 
+    job = queue.create_job(project_id, "thumbnail")
+
+    async def _finalize_thumb_job(
+        status: str,
+        stage: str,
+        progress: float,
+        *,
+        result: dict[str, Any] | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        with Session(request.app.state.engine) as session:
+            jrow = session.get(RenderJob, job.id)
+            if jrow is not None:
+                jrow.status = status
+                jrow.current_stage = stage
+                jrow.progress_pct = progress
+                if result is not None:
+                    jrow.result_json = json.dumps(result)
+                if error_message is not None:
+                    jrow.error_message = error_message
+                jrow.updated_at = datetime.now(tz=UTC)
+                session.add(jrow)
+                session.commit()
+        event: dict[str, Any] = {
+            "job_id": job.id,
+            "project_id": project_id,
+            "job_type": "thumbnail",
+            "stage": stage,
+            "phase": "completed",
+            "progress_pct": progress,
+            "status": status,
+        }
+        if error_message is not None:
+            event["error"] = error_message
+        await queue._bus.publish(event)
+
+    backdrop_jpg: Path | None = None
+    secondary_jpg: Path | None = None
     generated_items: list[ThumbnailVariantItem] = []
     files_to_hash: list[Path] = []
     primary_res = None
+
     try:
+        # Stage 1: extract video frame(s)
+        await queue.start_stage(job.id, stage_name="thumb_frames", progress_pct=15.0, vram_used_gb=0.0)
+        if frame_source is not None:
+            backdrop_jpg = await extract_video_frame_for_thumbnail(
+                frame_source,
+                thumbs_dir / "_frame.jpg",
+                runner,
+                timestamp_sec=max(0.1, frame_dur_sec * payload.frame_pct),
+                is_hdr=frame_is_hdr,
+            )
+            if payload.secondary_frame_pct is not None:
+                secondary_jpg = await extract_video_frame_for_thumbnail(
+                    frame_source,
+                    thumbs_dir / "_frame_b.jpg",
+                    runner,
+                    timestamp_sec=max(0.1, frame_dur_sec * payload.secondary_frame_pct),
+                    is_hdr=frame_is_hdr,
+                )
+        if queue.is_cancelled(job.id):
+            raise JobCancelledError()
+
+        # Stage 2: run Ollama copywriting ONCE per request and share across all platforms in a Social Pack
+        shared_concept: dict[str, Any] | None = None
+        if payload.use_ai_prompt:
+            await queue.start_stage(job.id, stage_name="thumb_ai_copy", progress_pct=35.0, vram_used_gb=5.8)
+            async with vram.stage("ollama_thumb_concept", estimated_vram_gb=5.8, unload_cb=llm_provider.unload):
+                shared_concept = await llm_provider.plan_thumbnail(
+                    archetype=proj.archetype,
+                    project_name=proj.name,
+                    transcript_text=transcript_snippet,
+                    user_prompt=payload.prompt,
+                    language=payload.language or "auto",
+                    platform=primary_platform,
+                    style=primary_style,
+                    frame_image_path=backdrop_jpg,
+                )
+        if queue.is_cancelled(job.id):
+            raise JobCancelledError()
+
+        # Stage 3: generate at most 1 landscape + 1 portrait Diffusers backdrop when explicitly requested
+        resolved_backend = "video_frame" if payload.backend == "auto" else payload.backend
+        shared_backdrops: dict[str, _PILImage.Image] = {}
+        shared_backend_used: str = resolved_backend
+        shared_fallback_reason: str | None = None
+
+        if resolved_backend in ("sana_sprint", "flux_schnell_nf4"):
+            try:
+                backends = thumb_mod.detect_thumbnail_backends(settings.hf_home)
+            except TypeError:
+                backends = thumb_mod.detect_thumbnail_backends()
+            if backends[resolved_backend]["available"]:
+                est_vram = 3.5 if resolved_backend == "sana_sprint" else 6.2
+                shared_prompt = (
+                    payload.prompt.strip()
+                    or (
+                        str(shared_concept["visual_prompt"])[:360]
+                        if shared_concept and shared_concept.get("visual_prompt")
+                        else (
+                            f"Cinematic {primary_plat_spec.label} thumbnail background for "
+                            f"{proj.archetype} ({primary_style}), dramatic lighting"
+                        )
+                    )
+                )
+                needed_orientations: list[str] = []
+                for plat_id in requested_platforms:
+                    ps = SOCIAL_PLATFORMS.get(plat_id, SOCIAL_PLATFORMS["youtube"])
+                    orient = "landscape" if ps.width >= ps.height else "portrait"
+                    if orient not in needed_orientations:
+                        needed_orientations.append(orient)
+
+                await queue.start_stage(
+                    job.id,
+                    stage_name="thumb_diffusers",
+                    progress_pct=65.0,
+                    vram_used_gb=est_vram,
+                )
+                for orient in needed_orientations:
+                    if queue.is_cancelled(job.id):
+                        raise JobCancelledError()
+                    diff_w, diff_h = (1024, 576) if orient == "landscape" else (576, 1024)
+                    async with vram.stage(f"diffusers_{resolved_backend}", estimated_vram_gb=est_vram):
+                        shared_backdrops[orient] = await asyncio.to_thread(
+                            thumb_mod._run_diffusers_thumbnail_sync,
+                            backend=resolved_backend,
+                            prompt=shared_prompt,
+                            hf_home=settings.hf_home,
+                            width=diff_w,
+                            height=diff_h,
+                        )
+            else:
+                shared_backend_used = "video_frame_fallback"
+                shared_fallback_reason = (
+                    f"Optional [ai] packages (torch/diffusers) not installed for {resolved_backend}; "
+                    "using video frame + art engine fallback."
+                )
+
+        if queue.is_cancelled(job.id):
+            raise JobCancelledError()
+
+        # Stage 4: composite all requested platforms in memory (~50ms each)
+        await queue.start_stage(job.id, stage_name="thumb_composite", progress_pct=90.0, vram_used_gb=0.0)
         for plat_id in requested_platforms:
+            ps = SOCIAL_PLATFORMS.get(plat_id, SOCIAL_PLATFORMS["youtube"])
+            orient = "landscape" if ps.width >= ps.height else "portrait"
             concrete_style = resolve_concrete_style(payload.style, platform=plat_id, archetype=proj.archetype)
             out_file = thumbs_dir / f"thumb_{plat_id}_{concrete_style}.{ext}"
             gen_res = await regenerate_project_thumbnail(
@@ -1663,6 +2261,11 @@ async def regenerate_thumbnail(
                 use_ai_prompt=payload.use_ai_prompt,
                 backdrop_image_path=backdrop_jpg,
                 secondary_image_path=secondary_jpg,
+                language=payload.language,
+                precomputed_concept=shared_concept,
+                precomputed_base_img=shared_backdrops.get(orient),
+                precomputed_backend_used=shared_backend_used,
+                precomputed_fallback_reason=shared_fallback_reason,
             )
             rel = f"thumbnails/{out_file.name}"
             generated_items.append(
@@ -1687,22 +2290,33 @@ async def regenerate_thumbnail(
                 if plat_id == "youtube" or len(requested_platforms) == 1:
                     compat_png = thumbs_dir / "thumb_primary.png"
                     if out_file != compat_png:
-                        from PIL import Image as _PILImage
-
                         with _PILImage.open(out_file) as _saved_im:
                             save_thumbnail_image(_saved_im, compat_png, fmt="png")
                         files_to_hash.append(compat_png)
+
+        _update_manifest_entries(delivery_dir, files_to_hash)
+        assert primary_res is not None
+        primary_item = next(
+            (it for it in generated_items if it.platform == primary_res.platform),
+            generated_items[0],
+        )
+        await _finalize_thumb_job(
+            "completed",
+            "done",
+            100.0,
+            result={"count": len(generated_items), "backend_used": primary_res.backend_used},
+        )
+    except JobCancelledError:
+        await _finalize_thumb_job("cancelled", "cancelled", 0.0, error_message="Thumbnail generation cancelled")
+        raise HTTPException(status_code=409, detail="Thumbnail generation cancelled") from None
+    except Exception as exc:  # noqa: BLE001
+        await _finalize_thumb_job("failed", "failed", 0.0, error_message=str(exc))
+        raise
     finally:
         for tmp_f in (backdrop_jpg, secondary_jpg):
             if tmp_f is not None and tmp_f.exists():
                 tmp_f.unlink()
 
-    _update_manifest_entries(delivery_dir, files_to_hash)
-    assert primary_res is not None
-    primary_item = next(
-        (it for it in generated_items if it.platform == primary_res.platform),
-        generated_items[0],
-    )
     return ThumbnailRegenerateResponse(
         project_id=project_id,
         relpath=primary_item.relpath,
@@ -1760,10 +2374,20 @@ async def delete_project(
 
         jobs = list(session.exec(select(RenderJob).where(RenderJob.project_id == project_id)).all())
         job_ids = [j.id for j in jobs]
+        recorded_delivery_dirs: list[str] = []
+        for j in jobs:
+            if j.job_type == "export" and j.result_json:
+                try:
+                    dd = json.loads(j.result_json).get("delivery_dir")
+                    if isinstance(dd, str) and dd.strip():
+                        recorded_delivery_dirs.append(dd.strip())
+                except Exception:  # noqa: BLE001
+                    pass
         revisions = list(session.exec(select(TimelineRevision).where(TimelineRevision.project_id == project_id)).all())
         rev_ids = [r.id for r in revisions]
         assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
         asset_ids = [a.id for a in assets]
+        source_paths_protected: set[Path] = {Path(a.source_path).resolve() for a in assets if a.source_path}
 
         scratch_paths_to_remove: set[str] = set()
         for a in assets:
@@ -1824,12 +2448,87 @@ async def delete_project(
         deleted_scratch_files += sum(1 for f in cand_dir.rglob("*") if f.is_file())
         shutil.rmtree(cand_dir)
 
-    deleted_exports_dir = False
+    deleted_export_paths: list[str] = []
     if delete_exports:
+        allowed_roots = _get_allowed_export_roots(settings)
         default_dir = (export_root / project_id).resolve()
         if default_dir != export_root and default_dir.is_relative_to(export_root) and default_dir.is_dir():
             shutil.rmtree(default_dir)
-            deleted_exports_dir = True
+            deleted_export_paths.append(str(default_dir))
+
+        seen_custom: set[Path] = {default_dir}
+        videon_subdirs = (
+            "overlays",
+            "subtitles",
+            "thumbnails",
+            "luts",
+            "shorts_9x16_60fps",
+            "localized",
+            "resolve_linux_dnxhr",
+        )
+        for raw_dir in recorded_delivery_dirs:
+            cand = Path(raw_dir).resolve()
+            if cand in seen_custom or not cand.is_dir():
+                continue
+            seen_custom.add(cand)
+            if not any(cand == root or cand.is_relative_to(root) for root in allowed_roots):
+                continue
+
+            # Guard ownership if metadata.json exists and specifies a different project_id
+            meta_file = cand / "metadata.json"
+            if meta_file.is_file():
+                try:
+                    meta_pid = json.loads(meta_file.read_text(encoding="utf-8")).get("project_id")
+                    if isinstance(meta_pid, str) and meta_pid and meta_pid != project_id:
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
+
+            manifest_file = cand / "manifest.sha256.json"
+            removed_any = False
+            if manifest_file.is_file():
+                try:
+                    art_keys = list(
+                        (json.loads(manifest_file.read_text(encoding="utf-8")).get("artifacts") or {}).keys()
+                    )
+                except Exception:  # noqa: BLE001
+                    art_keys = []
+                for rel in art_keys:
+                    if not isinstance(rel, str) or ".." in Path(rel).parts:
+                        continue
+                    fp = (cand / rel).resolve()
+                    if fp.is_relative_to(cand) and fp not in source_paths_protected and fp.is_file():
+                        fp.unlink()
+                        removed_any = True
+                if manifest_file.is_file():
+                    manifest_file.unlink()
+                    removed_any = True
+
+            # Prune empty VideOn export subdirectories
+            for sub_name in videon_subdirs:
+                sub_p = (cand / sub_name).resolve()
+                if not sub_p.is_dir() or not sub_p.is_relative_to(cand):
+                    continue
+                for nested in sorted(sub_p.rglob("*"), reverse=True):
+                    if nested.is_dir():
+                        try:
+                            nested.rmdir()
+                        except OSError:
+                            pass
+                try:
+                    sub_p.rmdir()
+                except OSError:
+                    pass
+
+            # Remove custom folder itself only when it is NOT an allowlisted root and is now empty
+            if cand not in allowed_roots:
+                try:
+                    cand.rmdir()
+                    removed_any = True
+                except OSError:
+                    pass
+            if removed_any:
+                deleted_export_paths.append(str(cand))
 
     return ProjectDeleteResponse(
         project_id=project_id,
@@ -1837,7 +2536,8 @@ async def delete_project(
         deleted_revisions=len(rev_ids),
         deleted_jobs=len(job_ids),
         deleted_scratch_files=deleted_scratch_files,
-        deleted_exports_dir=deleted_exports_dir,
+        deleted_exports_dir=bool(deleted_export_paths),
+        deleted_export_paths=deleted_export_paths,
     )
 
 

@@ -20,6 +20,7 @@ from app.api.router import router as api_router
 from app.color.grading import LUT_PRESETS
 from app.core.config import Settings, get_settings
 from app.core.db import check_db_integrity, create_db_engine, ensure_secure_dirs, init_db
+from app.core.languages import SUPPORTED_LANGUAGE_CODES
 from app.core.logging import configure_logging
 from app.core.middleware import (
     LanDeviceAuthMiddleware,
@@ -35,6 +36,7 @@ from app.jobs.vram import RTX3070VRAMStageManager
 from app.llm.ollama import LLMProvider, OllamaDirectorProvider
 from app.models.dto import ArchetypeLiteral, HealthResponse, ReadyResponse
 from app.stt.provider import FasterWhisperSTTProvider, STTProvider
+from app.tts.providers import TTSRouter
 from app.vision.analyzer import OpenCVVisionAnalyzer, VisionAnalyzer
 
 
@@ -72,6 +74,7 @@ def create_app(
     stt_provider: STTProvider | None = None,
     vision_analyzer: VisionAnalyzer | None = None,
     llm_provider: LLMProvider | None = None,
+    tts_router: Any | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     """Create and configure the VideOn Local-First FastAPI application."""
@@ -97,6 +100,7 @@ def create_app(
         models_dir=cfg.models_dir,
     )
     active_llm: LLMProvider = llm_provider or OllamaDirectorProvider(cfg, client=http_client)
+    active_tts: Any = tts_router or TTSRouter(cfg)
 
     vram_manager = RTX3070VRAMStageManager(max_vram_gb=cfg.max_vram_gb)
     job_bus = JobEventBus()
@@ -128,6 +132,7 @@ def create_app(
     application.state.stt_provider = active_stt
     application.state.vision_analyzer = active_vision
     application.state.llm_provider = active_llm
+    application.state.tts_router = active_tts
     application.state.vram_manager = vram_manager
     application.state.job_bus = job_bus
     application.state.job_queue = job_queue
@@ -222,6 +227,8 @@ def create_app(
             lan_mode=cfg.lan_mode,
             supported_archetypes=list(get_args(ArchetypeLiteral)),
             supported_luts=list(LUT_PRESETS.keys()),
+            supported_languages=list(SUPPORTED_LANGUAGE_CODES),
+            tts_languages=request.app.state.tts_router.readiness(),
             default_resolution="1080p60",
         )
         return JSONResponse(status_code=200 if db_ok else 503, content=payload.model_dump())

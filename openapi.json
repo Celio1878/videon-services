@@ -24,6 +24,35 @@
         "title": "AssetDeleteResponse",
         "type": "object"
       },
+      "CaptionCueUpdateRequest": {
+        "properties": {
+          "language": {
+            "enum": [
+              "en",
+              "pt-BR",
+              "es",
+              "de",
+              "zh",
+              "fr",
+              "it"
+            ],
+            "title": "Language",
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 400,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "language",
+          "text"
+        ],
+        "title": "CaptionCueUpdateRequest",
+        "type": "object"
+      },
       "DirectRequest": {
         "properties": {
           "archetype": {
@@ -51,11 +80,39 @@
             "default": "auto",
             "enum": [
               "auto",
+              "en",
               "pt-BR",
-              "en"
+              "es",
+              "de",
+              "zh",
+              "fr",
+              "it"
             ],
             "title": "Language Hint",
             "type": "string"
+          },
+          "target_languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "en",
+                    "pt-BR",
+                    "es",
+                    "de",
+                    "zh",
+                    "fr",
+                    "it"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Languages"
           },
           "tech_glossary": {
             "anyOf": [
@@ -215,10 +272,71 @@
             "title": "Burn Captions",
             "type": "boolean"
           },
+          "caption_language": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "en",
+              "pt-BR",
+              "es",
+              "de",
+              "zh",
+              "fr",
+              "it"
+            ],
+            "title": "Caption Language",
+            "type": "string"
+          },
+          "dub_languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "en",
+                    "pt-BR",
+                    "es",
+                    "de",
+                    "zh",
+                    "fr",
+                    "it"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dub Languages"
+          },
           "export_fcpxml": {
             "default": true,
             "title": "Export Fcpxml",
             "type": "boolean"
+          },
+          "export_languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "en",
+                    "pt-BR",
+                    "es",
+                    "de",
+                    "zh",
+                    "fr",
+                    "it"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Export Languages"
           },
           "export_mlt": {
             "default": true,
@@ -367,6 +485,64 @@
           "result"
         ],
         "title": "JobResponse",
+        "type": "object"
+      },
+      "LanguageSpecResponse": {
+        "properties": {
+          "ass_font_name": {
+            "title": "Ass Font Name",
+            "type": "string"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "is_cjk": {
+            "title": "Is Cjk",
+            "type": "boolean"
+          },
+          "iso639_2": {
+            "title": "Iso639 2",
+            "type": "string"
+          },
+          "kokoro_supported": {
+            "title": "Kokoro Supported",
+            "type": "boolean"
+          },
+          "label_en": {
+            "title": "Label En",
+            "type": "string"
+          },
+          "label_native": {
+            "title": "Label Native",
+            "type": "string"
+          },
+          "piper_supported": {
+            "title": "Piper Supported",
+            "type": "boolean"
+          },
+          "tts_ready_engine": {
+            "title": "Tts Ready Engine",
+            "type": "string"
+          },
+          "whisper_code": {
+            "title": "Whisper Code",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "iso639_2",
+          "whisper_code",
+          "label_en",
+          "label_native",
+          "is_cjk",
+          "ass_font_name",
+          "kokoro_supported",
+          "piper_supported",
+          "tts_ready_engine"
+        ],
+        "title": "LanguageSpecResponse",
         "type": "object"
       },
       "MediaAssetResponse": {
@@ -651,11 +827,37 @@
             "default": "off",
             "enum": [
               "off",
+              "en",
               "pt-BR",
-              "en"
+              "es",
+              "de",
+              "zh",
+              "fr",
+              "it"
             ],
             "title": "Adr Dub Language",
             "type": "string"
+          },
+          "adr_dub_mode": {
+            "default": "replace_voice",
+            "enum": [
+              "replace_voice",
+              "voiceover_duck",
+              "multi_track"
+            ],
+            "title": "Adr Dub Mode",
+            "type": "string"
+          },
+          "adr_voice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adr Voice"
           },
           "bgm_volume_db": {
             "default": -4.0,
@@ -801,11 +1003,32 @@
             "default": "auto",
             "enum": [
               "auto",
+              "en",
               "pt-BR",
-              "en"
+              "es",
+              "de",
+              "zh",
+              "fr",
+              "it"
             ],
             "title": "Primary Language",
             "type": "string"
+          },
+          "target_languages": {
+            "items": {
+              "enum": [
+                "en",
+                "pt-BR",
+                "es",
+                "de",
+                "zh",
+                "fr",
+                "it"
+              ],
+              "type": "string"
+            },
+            "title": "Target Languages",
+            "type": "array"
           },
           "target_resolution": {
             "default": "1080p60",
@@ -828,6 +1051,13 @@
           "deleted_assets": {
             "title": "Deleted Assets",
             "type": "integer"
+          },
+          "deleted_export_paths": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Deleted Export Paths",
+            "type": "array"
           },
           "deleted_exports_dir": {
             "title": "Deleted Exports Dir",
@@ -861,6 +1091,49 @@
         "title": "ProjectDeleteResponse",
         "type": "object"
       },
+      "ProjectLanguagesUpdateRequest": {
+        "properties": {
+          "primary_language": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "en",
+                  "pt-BR",
+                  "es",
+                  "de",
+                  "zh",
+                  "fr",
+                  "it"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Primary Language"
+          },
+          "target_languages": {
+            "items": {
+              "enum": [
+                "en",
+                "pt-BR",
+                "es",
+                "de",
+                "zh",
+                "fr",
+                "it"
+              ],
+              "type": "string"
+            },
+            "title": "Target Languages",
+            "type": "array"
+          }
+        },
+        "title": "ProjectLanguagesUpdateRequest",
+        "type": "object"
+      },
       "ProjectResponse": {
         "properties": {
           "active_revision_id": {
@@ -878,6 +1151,13 @@
             "title": "Archetype",
             "type": "string"
           },
+          "export_dirs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Export Dirs",
+            "type": "array"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -894,6 +1174,13 @@
           "primary_language": {
             "title": "Primary Language",
             "type": "string"
+          },
+          "target_languages": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Target Languages",
+            "type": "array"
           },
           "target_resolution": {
             "title": "Target Resolution",
@@ -966,12 +1253,26 @@
             "title": "Supported Archetypes",
             "type": "array"
           },
+          "supported_languages": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Supported Languages",
+            "type": "array"
+          },
           "supported_luts": {
             "items": {
               "type": "string"
             },
             "title": "Supported Luts",
             "type": "array"
+          },
+          "tts_languages": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Tts Languages",
+            "type": "object"
           }
         },
         "required": [
@@ -1232,6 +1533,11 @@
         "properties": {
           "available": {
             "title": "Available",
+            "type": "boolean"
+          },
+          "cached": {
+            "default": false,
+            "title": "Cached",
             "type": "boolean"
           },
           "cuda_ready": {
@@ -1521,6 +1827,21 @@
             "default": "",
             "maxLength": 90,
             "title": "Headline",
+            "type": "string"
+          },
+          "language": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "en",
+              "pt-BR",
+              "es",
+              "de",
+              "zh",
+              "fr",
+              "it"
+            ],
+            "title": "Language",
             "type": "string"
           },
           "output_dir": {
@@ -1889,6 +2210,7 @@
               "set_speed",
               "set_transition",
               "add_overlay",
+              "update_overlay",
               "delete_overlay"
             ],
             "title": "Action",
@@ -2004,6 +2326,27 @@
               }
             ],
             "title": "Overlay Kind"
+          },
+          "overlay_language": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "en",
+                  "pt-BR",
+                  "es",
+                  "de",
+                  "zh",
+                  "fr",
+                  "it"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overlay Language"
           },
           "overlay_start_ms": {
             "anyOf": [
@@ -2145,6 +2488,38 @@
           "action"
         ],
         "title": "TimelineEditRequest",
+        "type": "object"
+      },
+      "TranslateRequest": {
+        "properties": {
+          "overwrite": {
+            "default": false,
+            "title": "Overwrite",
+            "type": "boolean"
+          },
+          "target_languages": {
+            "items": {
+              "enum": [
+                "en",
+                "pt-BR",
+                "es",
+                "de",
+                "zh",
+                "fr",
+                "it"
+              ],
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Target Languages",
+            "type": "array"
+          }
+        },
+        "required": [
+          "target_languages"
+        ],
+        "title": "TranslateRequest",
         "type": "object"
       },
       "ValidationError": {
@@ -2326,6 +2701,31 @@
         "summary": "Cancel Job",
         "tags": [
           "jobs"
+        ]
+      }
+    },
+    "/api/languages": {
+      "get": {
+        "operationId": "get_languages_api_languages_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/LanguageSpecResponse"
+                  },
+                  "title": "Response Get Languages Api Languages Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Languages",
+        "tags": [
+          "system"
         ]
       }
     },
@@ -2777,6 +3177,69 @@
         ]
       }
     },
+    "/api/projects/{project_id}/cues/{cue_id}": {
+      "patch": {
+        "operationId": "update_caption_cue_api_projects__project_id__cues__cue_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "cue_id",
+            "required": true,
+            "schema": {
+              "title": "Cue Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaptionCueUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Caption Cue Api Projects  Project Id  Cues  Cue Id  Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Caption Cue",
+        "tags": [
+          "timeline"
+        ]
+      }
+    },
     "/api/projects/{project_id}/direct": {
       "post": {
         "operationId": "run_ai_director_api_projects__project_id__direct_post",
@@ -3001,6 +3464,58 @@
         "summary": "Download Project Export",
         "tags": [
           "export"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/languages": {
+      "patch": {
+        "operationId": "update_project_languages_api_projects__project_id__languages_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectLanguagesUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Project Languages",
+        "tags": [
+          "projects"
         ]
       }
     },
@@ -3706,6 +4221,58 @@
         "summary": "Timeline Undo",
         "tags": [
           "timeline"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/translate": {
+      "post": {
+        "operationId": "translate_project_api_projects__project_id__translate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TranslateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Translate Project",
+        "tags": [
+          "director"
         ]
       }
     },

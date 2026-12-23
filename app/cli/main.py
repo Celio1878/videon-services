@@ -14,9 +14,12 @@ from sqlmodel import Session
 
 from app.core.config import get_settings
 from app.core.db import backup_database, check_db_integrity, create_db_engine, ensure_secure_dirs, restore_database
+from app.extras.thumbnails import detect_thumbnail_backends, download_thumbnail_model
 from app.ingest.proxy import ScratchCacheManager
 from app.ingest.runner import SubprocessFFmpegRunner
 from app.main import create_app
+from app.tts.models import check_models_status, download_piper_models
+from app.tts.providers import probe_tts_language_readiness
 
 cli = typer.Typer(name="videon", help="VideOn Local-First AI Video Editing & Post-Production Studio CLI.")
 
@@ -56,6 +59,7 @@ def doctor(json_out: bool = typer.Option(False, "--json", help="Emit JSON diagno
         "ollama": {"available": ollama_ok, "models": ollama_models},
         "scratch_free_gb": disk_free_gb,
         "media_roots": [str(r) for r in cfg.media_roots],
+        "tts_languages": probe_tts_language_readiness(cfg),
     }
     if json_out:
         typer.echo(json.dumps(report, indent=2))
@@ -112,3 +116,58 @@ def prune_cache(max_gb: float = typer.Option(20.0, "--max-gb")) -> None:
     with Session(engine) as session:
         evicted = mgr.prune_lru(session)
     typer.echo(f"Evicted {evicted} scratch cache entries.")
+
+
+@cli.command()
+def models(
+    check: bool = typer.Option(False, "--check", help="Inspect installed TTS & thumbnail models."),
+    download: bool = typer.Option(False, "--download", help="Download MIT Piper voices or AI thumbnail models."),
+    lang: str = typer.Option("all", "--lang", help="Comma-separated language codes or 'all'."),
+    thumbnail: str | None = typer.Option(
+        None,
+        "--thumbnail",
+        help="Optional AI thumbnail model to pre-download: sana_sprint or flux_schnell_nf4.",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Inspect or download isolated local TTS and AI thumbnail models."""
+    cfg = get_settings()
+    if download:
+        if thumbnail is not None:
+            if thumbnail not in ("sana_sprint", "flux_schnell_nf4"):
+                typer.echo(
+                    f"Unsupported thumbnail model '{thumbnail}'. Choose 'sana_sprint' or 'flux_schnell_nf4'.",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            dl_result = download_thumbnail_model(thumbnail, cfg.hf_home)  # type: ignore[arg-type]
+            if json_out:
+                typer.echo(json.dumps(dl_result, indent=2))
+            else:
+                typer.echo(
+                    f"Thumbnail model '{thumbnail}' cached: {dl_result['cached']} ({dl_result['snapshot_dir']})"
+                )
+            return
+        targets = [part.strip() for part in lang.split(",") if part.strip()]
+        result = download_piper_models(cfg, targets)
+        if json_out:
+            typer.echo(json.dumps(result, indent=2))
+        else:
+            typer.echo(f"Piper binary ready: {result['piper_binary']}")
+            typer.echo(f"TTS readiness: {result['tts_languages']}")
+        return
+    _ = check
+    status = check_models_status(cfg)
+    status["thumbnail_backends"] = detect_thumbnail_backends(cfg.hf_home)
+    if json_out:
+        typer.echo(json.dumps(status, indent=2))
+    else:
+        thumb_summary = {
+            k: ("cached" if v.get("cached") else "not cached")
+            for k, v in status["thumbnail_backends"].items()
+            if k != "video_frame"
+        }
+        typer.echo(
+            f"Kokoro-82M: {status['kokoro_installed']} | Piper binary: {status['piper_binary_ready']} | "
+            f"Languages: {status['tts_languages']} | Thumbnails: {thumb_summary}"
+        )

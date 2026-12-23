@@ -227,6 +227,7 @@ def _clone_revision_with_maps(
             end_ms=ov.end_ms,
             title=ov.title,
             payload_json=ov.payload_json,
+            translations_json=getattr(ov, "translations_json", "{}") or "{}",
             rendered_png_path=ov.rendered_png_path,
         )
         session.add(cloned_ov)
@@ -444,6 +445,57 @@ def apply_timeline_edit(session: Session, project: Project, req: TimelineEditReq
                 payload_json=json.dumps({"body": (req.overlay_body or "").strip()[:240]}),
             )
         )
+
+    elif req.action == "update_overlay" and req.overlay_id:
+        target_ov_id = overlay_id_map.get(req.overlay_id, req.overlay_id)
+        target_ov = session.get(OverlayElement, target_ov_id)
+        if not target_ov or target_ov.revision_id != new_rev.id:
+            raise ValueError(f"Overlay not found: {req.overlay_id}")
+        if req.overlay_kind is not None:
+            target_ov.kind = req.overlay_kind
+        if req.overlay_start_ms is not None:
+            target_ov.start_ms = max(0, int(req.overlay_start_ms))
+        if req.overlay_end_ms is not None:
+            target_ov.end_ms = max(target_ov.start_ms + 500, int(req.overlay_end_ms))
+        elif target_ov.end_ms < target_ov.start_ms + 500:
+            target_ov.end_ms = target_ov.start_ms + 500
+
+        ov_lang = (req.overlay_language or "").strip()
+        if ov_lang and ov_lang != "auto":
+            try:
+                tr_map = json.loads(getattr(target_ov, "translations_json", "{}") or "{}")
+                if not isinstance(tr_map, dict):
+                    tr_map = {}
+            except Exception:  # noqa: BLE001
+                tr_map = {}
+            raw_entry = tr_map.get(ov_lang)
+            existing_entry = raw_entry if isinstance(raw_entry, dict) else {}
+            next_title = (
+                req.overlay_title.strip()[:100]
+                if req.overlay_title is not None
+                else str(existing_entry.get("title", target_ov.title))
+            )
+            next_body = (
+                req.overlay_body.strip()[:240]
+                if req.overlay_body is not None
+                else str(existing_entry.get("body", json.loads(target_ov.payload_json or "{}").get("body", "")))
+            )
+            tr_map[ov_lang] = {"title": next_title, "body": next_body}
+            target_ov.translations_json = json.dumps(tr_map, ensure_ascii=False)
+            # If editing matches the project's primary language, also update the base title/body
+            if req.overlay_language == project.primary_language:
+                target_ov.title = next_title
+                payload_obj = json.loads(target_ov.payload_json or "{}")
+                payload_obj["body"] = next_body
+                target_ov.payload_json = json.dumps(payload_obj, ensure_ascii=False)
+        else:
+            if req.overlay_title is not None and req.overlay_title.strip():
+                target_ov.title = req.overlay_title.strip()[:100]
+            if req.overlay_body is not None:
+                payload_obj = json.loads(target_ov.payload_json or "{}")
+                payload_obj["body"] = req.overlay_body.strip()[:240]
+                target_ov.payload_json = json.dumps(payload_obj, ensure_ascii=False)
+        session.add(target_ov)
 
     elif req.action == "delete_overlay" and req.overlay_id:
         target_ov_id = overlay_id_map.get(req.overlay_id, req.overlay_id)

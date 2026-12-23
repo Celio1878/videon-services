@@ -336,10 +336,10 @@ def test_ai_thumbnail_backends_regeneration_and_fallback(
     proj = client.post("/api/projects", json={"name": "ThumbDemo", "archetype": "code-screen"}).json()
     client.post(f"/api/projects/{proj['id']}/scan", json={"paths": [str(src)]})
 
-    # 1. Auto / video_frame generation works even before Render & Export
+    # 1. video_frame generation works even before Render & Export
     r1 = client.post(
         f"/api/projects/{proj['id']}/thumbnail/regenerate",
-        json={"backend": "auto", "theme": "code_terminal", "frame_pct": 0.4},
+        json={"backend": "video_frame", "theme": "code_terminal", "frame_pct": 0.4},
     )
     assert r1.status_code == 200
     d1 = r1.json()

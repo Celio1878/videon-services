@@ -9,9 +9,12 @@ from app.audio.mastering import (
     AudioMasteringConfig,
     build_atempo_filter,
     build_bgm_mix_chains,
+    build_dub_replace_chains,
+    build_dub_voiceover_duck_chains,
     build_master_audio_filter,
 )
 from app.color.grading import ColorGradeConfig, build_color_filter
+from app.core.languages import get_language_spec
 from app.core.security import (
     escape_ffmpeg_filter_path,
     sanitize_ffmpeg_command,
@@ -42,6 +45,9 @@ class ClipSegmentSpec:
     pip_corner: str = "bottom-right"
     pip_offset_ms: float = 0.0
     pip_has_audio: bool = False
+    dub_audio_tracks: tuple[tuple[str, Path], ...] = ()
+    dub_mix_mode: str = "replace_voice"  # replace_voice | voiceover_duck | multi_track
+    source_language: str = "en"
 
 
 @dataclass(frozen=True)
@@ -77,6 +83,9 @@ class RenderSpec:
     pip_corner: str = "bottom-right"
     pip_offset_ms: float = 0.0
     pip_has_audio: bool = False
+    dub_audio_tracks: tuple[tuple[str, Path], ...] = ()
+    dub_mix_mode: str = "replace_voice"  # replace_voice | voiceover_duck | multi_track
+    source_language: str = "en"
 
 
 def _resolve_audio_profile(spec: RenderSpec) -> str:
@@ -243,6 +252,7 @@ class FFmpegFiltergraphBuilder:
         has_edl_clips = len(spec.clips) > 0 and spec.preset != "9x16_60fps"
         has_overlays = len(spec.overlay_pngs) > 0 and spec.preset != "9x16_60fps"
         has_bgm = spec.bgm_path is not None
+        has_dub = len(spec.dub_audio_tracks) > 0
         has_pip = spec.pip_source_path is not None and not has_edl_clips
         is_portrait_to_16_9 = spec.preset != "9x16_60fps" and spec.source_height > spec.source_width
         is_split_short = (
@@ -255,6 +265,7 @@ class FFmpegFiltergraphBuilder:
             has_edl_clips
             or has_overlays
             or has_bgm
+            or has_dub
             or has_pip
             or is_portrait_to_16_9
             or is_split_short
@@ -371,6 +382,13 @@ class FFmpegFiltergraphBuilder:
         overlay_start_idx = next_idx
         for png_path, _ov_s, _ov_e in spec.overlay_pngs if has_overlays else ():
             extra_inputs.extend(["-i", str(png_path)])
+            next_idx += 1
+
+        dub_input_indices: list[tuple[str, int]] = []
+        for dub_lang, dub_wav in spec.dub_audio_tracks:
+            dub_input_indices.append((dub_lang, next_idx))
+            extra_inputs.extend(["-i", str(dub_wav)])
+            next_idx += 1
 
         clips_have_audio = (
             any(c.has_audio for c in spec.clips)
@@ -526,7 +544,52 @@ class FFmpegFiltergraphBuilder:
 
         output_has_audio = False
         needs_shortest = False
-        if bgm_idx is not None and clips_have_audio:
+        extra_audio_maps: list[tuple[str, str, str, bool]] = []
+        if dub_input_indices and spec.dub_mix_mode == "replace_voice":
+            dub_lang, dub_i = dub_input_indices[0]
+            fc_chains.extend(
+                build_dub_replace_chains(
+                    spec.audio,
+                    dub_pad=f"[{dub_i}:a]",
+                    bgm_pad=f"[{bgm_idx}:a]" if bgm_idx is not None else None,
+                    out_pad="[a_master]",
+                    audio_profile=audio_profile,
+                )
+            )
+            a_cur = "[a_master]"
+            output_has_audio = True
+            d_spec = get_language_spec(dub_lang)
+            extra_audio_maps.append((a_cur, d_spec.iso639_2, f"{d_spec.label_native} (Dub)", True))
+        elif dub_input_indices and spec.dub_mix_mode == "voiceover_duck" and clips_have_audio:
+            dub_lang, dub_i = dub_input_indices[0]
+            fc_chains.extend(
+                build_dub_voiceover_duck_chains(
+                    spec.audio,
+                    orig_pad=a_cur,
+                    dub_pad=f"[{dub_i}:a]",
+                    out_pad="[a_master]",
+                    audio_profile=audio_profile,
+                )
+            )
+            a_cur = "[a_master]"
+            output_has_audio = True
+            d_spec = get_language_spec(dub_lang)
+            extra_audio_maps.append((a_cur, d_spec.iso639_2, f"{d_spec.label_native} (VO)", True))
+        elif dub_input_indices and spec.dub_mix_mode == "multi_track":
+            if clips_have_audio:
+                fc_chains.append(f"{a_cur}{af_expr}[a_master]")
+                src_spec = get_language_spec(spec.source_language)
+                extra_audio_maps.append(("[a_master]", src_spec.iso639_2, f"Original ({src_spec.label_native})", True))
+                output_has_audio = True
+            for d_pos, (dub_lang, dub_i) in enumerate(dub_input_indices):
+                d_pad = f"[a_dub_{d_pos}]"
+                fc_chains.append(f"[{dub_i}:a]aformat=sample_rates=48000:channel_layouts=stereo,{af_expr}{d_pad}")
+                d_spec = get_language_spec(dub_lang)
+                extra_audio_maps.append(
+                    (d_pad, d_spec.iso639_2, f"{d_spec.label_native} (Dub)", not output_has_audio and d_pos == 0)
+                )
+                output_has_audio = True
+        elif bgm_idx is not None and clips_have_audio:
             fc_chains.extend(
                 build_bgm_mix_chains(
                     spec.audio,
@@ -565,7 +628,10 @@ class FFmpegFiltergraphBuilder:
             "-map",
             v_cur,
         ]
-        if output_has_audio:
+        if extra_audio_maps:
+            for pad, _iso, _title, _is_def in extra_audio_maps:
+                args.extend(["-map", pad])
+        elif output_has_audio:
             args.extend(["-map", a_cur])
         else:
             args.append("-an")
@@ -588,6 +654,17 @@ class FFmpegFiltergraphBuilder:
         )
         if output_has_audio:
             args.extend(["-c:a", "aac", "-b:a", "256k"])
+            for s_idx, (_pad, iso_code, title, is_def) in enumerate(extra_audio_maps):
+                args.extend(
+                    [
+                        f"-metadata:s:a:{s_idx}",
+                        f"language={iso_code}",
+                        f"-metadata:s:a:{s_idx}",
+                        f"title={title}",
+                        f"-disposition:a:{s_idx}",
+                        "default" if is_def else "0",
+                    ]
+                )
         if needs_shortest:
             args.append("-shortest")
         args.extend(["-movflags", "+faststart", str(spec.output_path)])
@@ -771,6 +848,7 @@ class FFmpegFiltergraphBuilder:
         vcodec_args = _build_vcodec_args(caps, spec.video_codec)
         has_overlays = len(spec.overlay_pngs) > 0
         has_bgm = spec.bgm_path is not None
+        has_dub = len(spec.dub_audio_tracks) > 0
         burn_ass = spec.burn_ass_path is not None and caps.has_ass_filter
         vidstab_flt = _vidstab_transform_filter(spec, caps)
         fade_sec = max(0.0, min(2.0, float(spec.intro_outro_fade_sec)))
@@ -785,6 +863,7 @@ class FFmpegFiltergraphBuilder:
             not use_xfade
             and not has_overlays
             and not has_bgm
+            and not has_dub
             and not burn_ass
             and not has_segment_audio
             and not vidstab_flt
@@ -865,6 +944,13 @@ class FFmpegFiltergraphBuilder:
         overlay_start_idx = next_input_idx
         for png_path, _ov_s, _ov_e in spec.overlay_pngs:
             extra_inputs.extend(["-i", str(png_path)])
+            next_input_idx += 1
+
+        dub_input_indices: list[tuple[str, int]] = []
+        for dub_lang, dub_wav in spec.dub_audio_tracks:
+            dub_input_indices.append((dub_lang, next_input_idx))
+            extra_inputs.extend(["-i", str(dub_wav)])
+            next_input_idx += 1
 
         post_v: list[str] = []
         if vidstab_flt:
@@ -897,7 +983,58 @@ class FFmpegFiltergraphBuilder:
 
         output_has_audio = False
         needs_shortest = False
-        if bgm_idx is not None and has_segment_audio:
+        extra_audio_maps: list[tuple[str, str, str, bool]] = []
+        if dub_input_indices and spec.dub_mix_mode == "replace_voice":
+            dub_lang, dub_i = dub_input_indices[0]
+            fc_chains.extend(
+                build_dub_replace_chains(
+                    spec.audio,
+                    dub_pad=f"[{dub_i}:a]",
+                    bgm_pad=f"[{bgm_idx}:a]" if bgm_idx is not None else None,
+                    out_pad="[a_pre_fade]" if a_fade_suffix else "[a_master]",
+                    audio_profile=audio_profile,
+                )
+            )
+            if a_fade_suffix:
+                fc_chains.append(f"[a_pre_fade]anull{a_fade_suffix}[a_master]")
+            a_cur = "[a_master]"
+            output_has_audio = True
+            d_spec = get_language_spec(dub_lang)
+            extra_audio_maps.append((a_cur, d_spec.iso639_2, f"{d_spec.label_native} (Dub)", True))
+        elif dub_input_indices and spec.dub_mix_mode == "voiceover_duck" and has_segment_audio:
+            dub_lang, dub_i = dub_input_indices[0]
+            fc_chains.extend(
+                build_dub_voiceover_duck_chains(
+                    spec.audio,
+                    orig_pad=a_cur,
+                    dub_pad=f"[{dub_i}:a]",
+                    out_pad="[a_pre_fade]" if a_fade_suffix else "[a_master]",
+                    audio_profile=audio_profile,
+                )
+            )
+            if a_fade_suffix:
+                fc_chains.append(f"[a_pre_fade]anull{a_fade_suffix}[a_master]")
+            a_cur = "[a_master]"
+            output_has_audio = True
+            d_spec = get_language_spec(dub_lang)
+            extra_audio_maps.append((a_cur, d_spec.iso639_2, f"{d_spec.label_native} (VO)", True))
+        elif dub_input_indices and spec.dub_mix_mode == "multi_track":
+            if has_segment_audio:
+                fc_chains.append(f"{a_cur}{af_expr}{a_fade_suffix}[a_master]")
+                src_spec = get_language_spec(spec.source_language)
+                extra_audio_maps.append(("[a_master]", src_spec.iso639_2, f"Original ({src_spec.label_native})", True))
+                output_has_audio = True
+            for d_pos, (dub_lang, dub_i) in enumerate(dub_input_indices):
+                d_pad = f"[a_dub_{d_pos}]"
+                fc_chains.append(
+                    f"[{dub_i}:a]aformat=sample_rates=48000:channel_layouts=stereo,{af_expr}{a_fade_suffix}{d_pad}"
+                )
+                d_spec = get_language_spec(dub_lang)
+                extra_audio_maps.append(
+                    (d_pad, d_spec.iso639_2, f"{d_spec.label_native} (Dub)", not output_has_audio and d_pos == 0)
+                )
+                output_has_audio = True
+        elif bgm_idx is not None and has_segment_audio:
             fc_chains.extend(
                 build_bgm_mix_chains(
                     spec.audio,
@@ -931,7 +1068,10 @@ class FFmpegFiltergraphBuilder:
         if fc_chains:
             args.extend(["-filter_complex", validate_complex_filtergraph(";".join(fc_chains))])
         args.extend(["-map", v_cur if needs_v_encode else "0:v:0"])
-        if output_has_audio:
+        if extra_audio_maps:
+            for pad, _iso, _title, _is_def in extra_audio_maps:
+                args.extend(["-map", pad])
+        elif output_has_audio:
             args.extend(["-map", a_cur])
         else:
             args.append("-an")
@@ -957,6 +1097,17 @@ class FFmpegFiltergraphBuilder:
             args.extend(["-c:v", "copy"])
         if output_has_audio:
             args.extend(["-c:a", "aac", "-b:a", "256k"])
+            for s_idx, (_pad, iso_code, title, is_def) in enumerate(extra_audio_maps):
+                args.extend(
+                    [
+                        f"-metadata:s:a:{s_idx}",
+                        f"language={iso_code}",
+                        f"-metadata:s:a:{s_idx}",
+                        f"title={title}",
+                        f"-disposition:a:{s_idx}",
+                        "default" if is_def else "0",
+                    ]
+                )
         if needs_shortest:
             args.append("-shortest")
         args.extend(["-movflags", "+faststart", str(spec.output_path)])

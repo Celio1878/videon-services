@@ -6,6 +6,7 @@ import asyncio
 import gc
 import importlib.util
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -13,8 +14,10 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
+from app.core.languages import contains_cjk, is_cjk_language, normalize_language_code
 from app.extras.enhancers import extract_video_frame_for_thumbnail
+from app.graphics.typography import load_multilingual_font, wrap_text_multilingual
 from app.ingest.runner import MediaRunner
 from app.jobs.vram import RTX3070VRAMStageManager
 from app.llm.ollama import LLMProvider
@@ -314,20 +317,23 @@ _FONT_CANDIDATES: dict[tuple[FontFamilyId, bool], list[str]] = {
 }
 
 
+_ACTIVE_THUMB_LANG = "en"
+_ACTIVE_THUMB_TEXT = ""
+
+
 def _load_style_font(
     family: FontFamilyId,
     size: int,
     *,
     bold: bool = True,
 ) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    clamped = max(10, int(size))
-    for fp in _FONT_CANDIDATES.get((family, bold), _FONT_CANDIDATES[("sans", True)]):
-        if Path(fp).is_file():
-            try:
-                return ImageFont.truetype(fp, size=clamped)
-            except OSError:
-                continue
-    return ImageFont.load_default()
+    return load_multilingual_font(
+        family,
+        size,
+        bold=bold,
+        text=_ACTIVE_THUMB_TEXT,
+        language=_ACTIVE_THUMB_LANG,
+    )
 
 
 def _load_font(size: int, *, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -335,24 +341,7 @@ def _load_font(size: int, *, bold: bool = True) -> ImageFont.FreeTypeFont | Imag
 
 
 def _wrap_headline(text: str, max_chars: int = 24, max_lines: int = 3) -> list[str]:
-    words = (text or "").strip().split()
-    if not words:
-        return ["VideOn Studio"]
-    lines: list[str] = []
-    current = ""
-    for word in words:
-        cand = f"{current} {word}".strip()
-        if len(cand) <= max_chars:
-            current = cand
-        else:
-            if current:
-                lines.append(current)
-            current = word if len(word) <= max_chars else f"{word[: max_chars - 1]}…"
-            if len(lines) >= max_lines:
-                break
-    if current and len(lines) < max_lines:
-        lines.append(current)
-    return lines[:max_lines]
+    return wrap_text_multilingual(text, max_units=max_chars, max_lines=max_lines)
 
 
 def _render_gradient_backdrop(
@@ -574,8 +563,13 @@ def composite_social_thumbnail(
     overlay_text: bool = True,
     width: int | None = None,
     height: int | None = None,
+    language: str = "en",
 ) -> Image.Image:
-    """Render any of 8 distinct social thumbnail styles across 7 platform aspect ratios."""
+    """Render any of 8 distinct social thumbnail styles across 7 platform aspect ratios with CJK support."""
+    global _ACTIVE_THUMB_LANG, _ACTIVE_THUMB_TEXT
+    _ACTIVE_THUMB_LANG = normalize_language_code(language) if language and language != "auto" else "en"
+    _ACTIVE_THUMB_TEXT = f"{headline} {subheadline} {badge} {brand_handle}"
+    is_cjk_copy = is_cjk_language(_ACTIVE_THUMB_LANG) or contains_cjk(_ACTIVE_THUMB_TEXT)
     plat = SOCIAL_PLATFORMS.get(platform, SOCIAL_PLATFORMS["youtube"])
     w = width or plat.width
     h = height or plat.height
@@ -585,10 +579,14 @@ def composite_social_thumbnail(
     theme = THUMBNAIL_THEMES.get(theme_id, THUMBNAIL_THEMES["cinema_amber"])
 
     clean_headline = (headline or "VideOn Studio").strip()[:68]
-    clean_badge = (badge or plat.label).strip().upper()[:26]
+    display_headline = clean_headline if is_cjk_copy else clean_headline.upper()
+    clean_badge = (badge or plat.label).strip()[:26]
+    if not is_cjk_copy:
+        clean_badge = clean_badge.upper()
     clean_sub = (subheadline or "").strip()[:88]
     clean_handle = (brand_handle or "").strip()[:32]
     margin = int(round(44 * u))
+    _ = display_headline
 
     # --- Style 1: YouTube Bold Impact ---
     if style == "youtube_bold_impact":
@@ -1162,25 +1160,86 @@ async def extract_smart_keyframes(
     return kept
 
 
-def detect_thumbnail_backends() -> dict[str, dict[str, Any]]:
-    """Inspect installed optional AI packages and CUDA readiness without importing torch eagerly."""
+def _probe_cuda_fast() -> bool:
+    """Detect CUDA availability without triggering a cold `import torch` (~29s)."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            return bool(torch_mod.cuda.is_available())
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            return bool(pynvml.nvmlDeviceGetCount() > 0)
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def is_diffusers_model_cached(
+    backend: Literal["sana_sprint", "flux_schnell_nf4"],
+    hf_home: Path | None = None,
+) -> bool:
+    """Return True iff the Hugging Face snapshot for `backend` is completely present locally."""
+    spec = DIFFUSERS_THUMBNAIL_MODELS.get(backend)
+    if not spec:
+        return False
+    base_home = (hf_home or get_settings().hf_home).resolve()
+    folder_name = f"models--{spec['repo_id'].replace('/', '--')}"
+    model_dir = base_home / "hub" / folder_name
+    snapshots_dir = model_dir / "snapshots"
+    if not snapshots_dir.is_dir():
+        return False
+    blobs_dir = model_dir / "blobs"
+    if blobs_dir.is_dir() and any(blobs_dir.glob("*.incomplete")):
+        return False
+    for snap in snapshots_dir.iterdir():
+        if not snap.is_dir():
+            continue
+        if (snap / "model_index.json").exists() and (snap / "transformer").is_dir() and (snap / "vae").is_dir():
+            return True
+    return False
+
+
+def download_thumbnail_model(
+    backend: Literal["sana_sprint", "flux_schnell_nf4"],
+    hf_home: Path,
+) -> dict[str, Any]:
+    """Pre-download a Diffusers thumbnail model into `<hf_home>/hub` outside HTTP requests."""
+    spec = DIFFUSERS_THUMBNAIL_MODELS[backend]
+    resolved_home = hf_home.resolve()
+    hub_cache = resolved_home / "hub"
+    hub_cache.mkdir(parents=True, exist_ok=True)
+    os.environ["HF_HOME"] = str(resolved_home)
+    os.environ["HF_HUB_CACHE"] = str(hub_cache)
+    from huggingface_hub import snapshot_download
+
+    snapshot_path = snapshot_download(repo_id=spec["repo_id"], cache_dir=str(hub_cache))
+    return {
+        "backend": backend,
+        "repo_id": spec["repo_id"],
+        "cached": is_diffusers_model_cached(backend, resolved_home),
+        "snapshot_dir": str(snapshot_path),
+    }
+
+
+def detect_thumbnail_backends(hf_home: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Inspect installed optional AI packages, CUDA readiness, and local HF cache without importing torch eagerly."""
     diffusers_installed = importlib.util.find_spec("diffusers") is not None
     torch_installed = importlib.util.find_spec("torch") is not None
     bnb_installed = importlib.util.find_spec("bitsandbytes") is not None
-    cuda_available = False
-    if torch_installed:
-        try:
-            import torch
-
-            cuda_available = bool(torch.cuda.is_available())
-        except Exception:  # noqa: BLE001
-            cuda_available = False
+    cuda_available = _probe_cuda_fast() if torch_installed else False
 
     return {
         "video_frame": {
             "id": "video_frame",
             "available": True,
             "cuda_ready": True,
+            "cached": True,
             "license": "Apache-2.0",
             "label": "Video Frame + Art Engine (0 GB VRAM)",
             "vram_gb": 0.0,
@@ -1189,6 +1248,7 @@ def detect_thumbnail_backends() -> dict[str, dict[str, Any]]:
             "id": "sana_sprint",
             "available": diffusers_installed and torch_installed,
             "cuda_ready": cuda_available,
+            "cached": is_diffusers_model_cached("sana_sprint", hf_home),
             "license": DIFFUSERS_THUMBNAIL_MODELS["sana_sprint"]["license"],
             "label": DIFFUSERS_THUMBNAIL_MODELS["sana_sprint"]["label"],
             "vram_gb": 3.5,
@@ -1197,11 +1257,22 @@ def detect_thumbnail_backends() -> dict[str, dict[str, Any]]:
             "id": "flux_schnell_nf4",
             "available": diffusers_installed and torch_installed and bnb_installed,
             "cuda_ready": cuda_available,
+            "cached": is_diffusers_model_cached("flux_schnell_nf4", hf_home),
             "license": DIFFUSERS_THUMBNAIL_MODELS["flux_schnell_nf4"]["license"],
             "label": DIFFUSERS_THUMBNAIL_MODELS["flux_schnell_nf4"]["label"],
             "vram_gb": 6.2,
         },
     }
+
+
+def _call_detect_thumbnail_backends(hf_home: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Call `detect_thumbnail_backends` compatibly with 0-arg unit test monkeypatches."""
+    if hf_home is None:
+        return detect_thumbnail_backends()
+    try:
+        return detect_thumbnail_backends(hf_home)
+    except TypeError:
+        return detect_thumbnail_backends()
 
 
 def _run_diffusers_thumbnail_sync(
@@ -1217,6 +1288,7 @@ def _run_diffusers_thumbnail_sync(
     os.environ["HF_HOME"] = str(resolved_home)
     os.environ["HF_HUB_CACHE"] = str(hub_cache)
     hub_cache.mkdir(parents=True, exist_ok=True)
+    cached_locally = is_diffusers_model_cached(backend, resolved_home)
 
     import torch
 
@@ -1226,11 +1298,23 @@ def _run_diffusers_thumbnail_sync(
         if backend == "sana_sprint":
             from diffusers import SanaSprintPipeline
 
-            pipe = SanaSprintPipeline.from_pretrained(
-                DIFFUSERS_THUMBNAIL_MODELS["sana_sprint"]["repo_id"],
-                torch_dtype=dtype,
-                cache_dir=str(hub_cache),
-            )
+            repo_id = DIFFUSERS_THUMBNAIL_MODELS["sana_sprint"]["repo_id"]
+            if cached_locally:
+                try:
+                    pipe = SanaSprintPipeline.from_pretrained(  # type: ignore[no-untyped-call]
+                        repo_id,
+                        dtype=dtype,
+                        cache_dir=str(hub_cache),
+                        local_files_only=True,
+                    )
+                except OSError:
+                    pipe = None
+            if pipe is None:
+                pipe = SanaSprintPipeline.from_pretrained(  # type: ignore[no-untyped-call]
+                    repo_id,
+                    dtype=dtype,
+                    cache_dir=str(hub_cache),
+                )
             if torch.cuda.is_available():
                 pipe.enable_model_cpu_offload()
             result = pipe(prompt=prompt, height=height, width=width, num_inference_steps=2, guidance_scale=4.5)
@@ -1239,20 +1323,43 @@ def _run_diffusers_thumbnail_sync(
 
         from diffusers import BitsAndBytesConfig, FluxPipeline, FluxTransformer2DModel
 
-        quant_cfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=dtype)
-        transformer = FluxTransformer2DModel.from_pretrained(
-            DIFFUSERS_THUMBNAIL_MODELS["flux_schnell_nf4"]["repo_id"],
-            subfolder="transformer",
-            quantization_config=quant_cfg,
-            torch_dtype=dtype,
-            cache_dir=str(hub_cache),
-        )
-        pipe = FluxPipeline.from_pretrained(
-            DIFFUSERS_THUMBNAIL_MODELS["flux_schnell_nf4"]["repo_id"],
-            transformer=transformer,
-            torch_dtype=dtype,
-            cache_dir=str(hub_cache),
-        )
+        repo_id = DIFFUSERS_THUMBNAIL_MODELS["flux_schnell_nf4"]["repo_id"]
+        quant_cfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=dtype)  # type: ignore[no-untyped-call]
+        transformer: Any = None
+        if cached_locally:
+            try:
+                transformer = FluxTransformer2DModel.from_pretrained(  # type: ignore[no-untyped-call]
+                    repo_id,
+                    subfolder="transformer",
+                    quantization_config=quant_cfg,
+                    dtype=dtype,
+                    cache_dir=str(hub_cache),
+                    local_files_only=True,
+                )
+                pipe = FluxPipeline.from_pretrained(  # type: ignore[no-untyped-call]
+                    repo_id,
+                    transformer=transformer,
+                    dtype=dtype,
+                    cache_dir=str(hub_cache),
+                    local_files_only=True,
+                )
+            except OSError:
+                transformer = None
+                pipe = None
+        if pipe is None:
+            transformer = FluxTransformer2DModel.from_pretrained(  # type: ignore[no-untyped-call]
+                repo_id,
+                subfolder="transformer",
+                quantization_config=quant_cfg,
+                dtype=dtype,
+                cache_dir=str(hub_cache),
+            )
+            pipe = FluxPipeline.from_pretrained(  # type: ignore[no-untyped-call]
+                repo_id,
+                transformer=transformer,
+                dtype=dtype,
+                cache_dir=str(hub_cache),
+            )
         if torch.cuda.is_available():
             pipe.enable_model_cpu_offload()
         result = pipe(
@@ -1299,11 +1406,17 @@ async def regenerate_project_thumbnail(
     use_ai_prompt: bool = True,
     backdrop_image_path: Path | None = None,
     secondary_image_path: Path | None = None,
+    language: str = "auto",
+    precomputed_concept: dict[str, Any] | None = None,
+    precomputed_base_img: Image.Image | None = None,
+    precomputed_backend_used: str | None = None,
+    precomputed_fallback_reason: str | None = None,
 ) -> ThumbnailGenerationResult:
     """Regenerate a single platform thumbnail using Ollama copywriting + 8-style art engine."""
     plat_spec = SOCIAL_PLATFORMS.get(platform, SOCIAL_PLATFORMS["youtube"])
     concrete_style = resolve_concrete_style(style, platform=platform, archetype=archetype)
     resolved_theme: ThumbnailThemeId = theme_id or DEFAULT_THEME_BY_ARCHETYPE.get(archetype, "cinema_amber")
+    resolved_lang = normalize_language_code(language) if language and language != "auto" else "en"
 
     ai_headline = project_name[:52] or f"VideOn {archetype}"
     ai_subheadline = f"{preset_label} · {plat_spec.label}"
@@ -1314,45 +1427,48 @@ async def regenerate_project_thumbnail(
     )
     effective_frame_pct = frame_pct
 
-    if use_ai_prompt:
+    concept: dict[str, Any] | None = precomputed_concept
+    if concept is None and use_ai_prompt:
         async with vram.stage("ollama_thumb_concept", estimated_vram_gb=5.8, unload_cb=llm_provider.unload):
             concept = await llm_provider.plan_thumbnail(
                 archetype=archetype,
                 project_name=project_name,
                 transcript_text=transcript_text,
                 user_prompt=user_prompt,
-                language="auto",
+                language=language or "auto",
                 platform=platform,
                 style=concrete_style,
                 frame_image_path=backdrop_image_path,
             )
-            ai_headline = str(concept.get("headline") or ai_headline)[:64]
-            ai_subheadline = str(concept.get("subheadline") or ai_subheadline)[:96]
-            ai_badge = str(concept.get("badge") or ai_badge)[:26]
-            if not user_prompt.strip() and concept.get("visual_prompt"):
-                ai_prompt = str(concept["visual_prompt"])[:360]
-            if isinstance(concept.get("frame_pct"), (int, float)):
-                effective_frame_pct = max(0.05, min(0.9, float(concept["frame_pct"])))
+    if concept is not None:
+        ai_headline = str(concept.get("headline") or ai_headline)[:64]
+        ai_subheadline = str(concept.get("subheadline") or ai_subheadline)[:96]
+        ai_badge = str(concept.get("badge") or ai_badge)[:26]
+        if not user_prompt.strip() and concept.get("visual_prompt"):
+            ai_prompt = str(concept["visual_prompt"])[:360]
+        if isinstance(concept.get("frame_pct"), (int, float)):
+            effective_frame_pct = max(0.05, min(0.9, float(concept["frame_pct"])))
 
     final_headline = user_headline.strip()[:68] if user_headline.strip() else ai_headline
     final_subheadline = user_subheadline.strip()[:96] if user_subheadline.strip() else ai_subheadline
     final_badge = user_badge.strip()[:26] if user_badge.strip() else ai_badge
 
-    backends = detect_thumbnail_backends()
     resolved_backend: Literal["video_frame", "sana_sprint", "flux_schnell_nf4"]
     if backend == "auto":
-        if backends["sana_sprint"]["available"] and backends["sana_sprint"]["cuda_ready"]:
-            resolved_backend = "sana_sprint"
-        else:
-            resolved_backend = "video_frame"
+        resolved_backend = "video_frame"
     else:
         resolved_backend = backend
 
-    fallback_reason: str | None = None
-    backend_used: str = resolved_backend
-    base_img: Image.Image | None = None
+    fallback_reason: str | None = precomputed_fallback_reason
+    backend_used: str = precomputed_backend_used or resolved_backend
+    base_img: Image.Image | None = precomputed_base_img
 
-    if resolved_backend in ("sana_sprint", "flux_schnell_nf4"):
+    if (
+        base_img is None
+        and precomputed_backend_used is None
+        and resolved_backend in ("sana_sprint", "flux_schnell_nf4")
+    ):
+        backends = _call_detect_thumbnail_backends(settings.hf_home)
         if backends[resolved_backend]["available"]:
             est_vram = 3.5 if resolved_backend == "sana_sprint" else 6.2
             diff_w = 1024 if plat_spec.width >= plat_spec.height else 576
@@ -1394,6 +1510,7 @@ async def regenerate_project_thumbnail(
         secondary_img=secondary_img,
         enhance_frame=enhance_frame,
         overlay_text=overlay_text,
+        language=resolved_lang,
     )
     save_thumbnail_image(rendered, out_path, fmt=output_format)
     return ThumbnailGenerationResult(
@@ -1415,7 +1532,7 @@ async def regenerate_project_thumbnail(
     )
 
 
-def build_thumbnail_presets_payload() -> dict[str, Any]:
+def build_thumbnail_presets_payload(hf_home: Path | None = None) -> dict[str, Any]:
     """Return full serialized catalog of platforms, styles, themes, formats, and AI backends."""
     return {
         "platforms": [
@@ -1441,5 +1558,5 @@ def build_thumbnail_presets_payload() -> dict[str, Any]:
         ],
         "themes": [{"id": t.id, "label": t.label} for t in THUMBNAIL_THEMES.values()],
         "formats": ["png", "jpg", "webp"],
-        "backends": list(detect_thumbnail_backends().values()),
+        "backends": list(_call_detect_thumbnail_backends(hf_home).values()),
     }

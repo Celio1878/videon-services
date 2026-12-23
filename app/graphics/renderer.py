@@ -8,21 +8,54 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from app.core.languages import get_language_spec, is_cjk_language
+from app.graphics.typography import load_multilingual_font
 from app.models.schema import CaptionCue, OverlayElement, TimelineClip
 
 
-def _load_overlay_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
-    for font_path in (
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    ):
-        p = Path(font_path)
-        if p.exists():
-            try:
-                return ImageFont.truetype(str(p), size=size)
-            except OSError:
-                pass
-    return ImageFont.load_default()
+def _load_overlay_font(
+    size: int,
+    *,
+    text: str = "",
+    language: str = "en",
+) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    return load_multilingual_font("sans", size, bold=True, text=text, language=language)
+
+
+def resolve_cue_text(cue: CaptionCue, language: str) -> str:
+    """Resolve cue text for `language` from source text, `translations_json`, or legacy `translated_text`."""
+    if language == cue.language:
+        return cue.text
+    raw_map = getattr(cue, "translations_json", "{}") or "{}"
+    try:
+        parsed = json.loads(raw_map)
+        if isinstance(parsed, dict) and isinstance(parsed.get(language), str) and parsed[language].strip():
+            return str(parsed[language])
+    except Exception:  # noqa: BLE001
+        pass
+    if cue.translated_text and language in ("en", "pt-BR"):
+        return cue.translated_text
+    return cue.text
+
+
+def resolve_overlay_text(overlay: OverlayElement, language: str | None = None) -> tuple[str, str]:
+    """Resolve `(title, body)` for an overlay card, honoring `translations_json[language]` when present."""
+    payload = json.loads(overlay.payload_json or "{}")
+    base_title = overlay.title
+    base_body = str(payload.get("body", ""))
+    if not language or language == "auto":
+        return base_title, base_body
+    raw_tr = getattr(overlay, "translations_json", "{}") or "{}"
+    try:
+        parsed = json.loads(raw_tr)
+        entry = parsed.get(language) if isinstance(parsed, dict) else None
+        if isinstance(entry, dict):
+            loc_title = str(entry.get("title") or base_title)
+            loc_body = str(entry.get("body") if entry.get("body") is not None else base_body)
+            return loc_title, loc_body
+    except Exception:  # noqa: BLE001
+        pass
+    return base_title, base_body
 
 
 def _ass_time(ms: int) -> str:
@@ -57,6 +90,8 @@ def build_ass_subtitles(
         font_size = max(44, int(round(76 * scale)))
         margin_v = max(60, int(round(110 * scale)))
     primary = "&H0012B5F5" if theme == "bold-amber" else "&H00FFFFFF"
+    font_name = get_language_spec(language).ass_font_name
+    cjk_lang = is_cjk_language(language)
     header = "\n".join(
         [
             "[Script Info]",
@@ -69,7 +104,7 @@ def build_ass_subtitles(
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
             "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
             "Alignment, MarginL, MarginR, MarginV, Encoding",
-            f"Style: Default,Inter,{font_size},{primary},&H00FFFFFF,&H00101014,&H80000000,"
+            f"Style: Default,{font_name},{font_size},{primary},&H00FFFFFF,&H00101014,&H80000000,"
             f"-1,0,0,0,100,100,0,0,1,4,2,2,60,60,{margin_v},1",
             "",
             "[Events]",
@@ -79,13 +114,13 @@ def build_ass_subtitles(
     events: list[str] = []
     for cue in cues:
         words = json.loads(cue.words_json or "[]")
-        text_line = cue.text if language == cue.language else (cue.translated_text or cue.text)
+        text_line = resolve_cue_text(cue, language)
         if words and language == cue.language:
             karaoke_parts = []
             for w in words:
                 dur_cs = max(1, (int(w["end_ms"]) - int(w["start_ms"])) // 10)
                 karaoke_parts.append(f"{{\\k{dur_cs}}}{w['text']}")
-            dialogue_text = " ".join(karaoke_parts)
+            dialogue_text = ("" if cjk_lang else " ").join(karaoke_parts)
         else:
             dialogue_text = text_line
         events.append(f"Dialogue: 0,{_ass_time(cue.start_ms)},{_ass_time(cue.end_ms)},Default,,0,0,0,,{dialogue_text}")
@@ -146,6 +181,7 @@ def remap_cues_to_clips(cues: list[CaptionCue], clips: list[TimelineClip]) -> li
                     end_ms=new_e,
                     text=cue.text,
                     translated_text=cue.translated_text,
+                    translations_json=getattr(cue, "translations_json", "{}") or "{}",
                     words_json=_shift_cue_words(
                         cue.words_json,
                         clip_in=clip.source_in_ms,
@@ -181,6 +217,7 @@ def slice_cues_for_window(cues: list[CaptionCue], start_ms: int, end_ms: int) ->
                 end_ms=new_e,
                 text=cue.text,
                 translated_text=cue.translated_text,
+                translations_json=getattr(cue, "translations_json", "{}") or "{}",
                 words_json=_shift_cue_words(
                     cue.words_json,
                     clip_in=start_ms,
@@ -198,16 +235,17 @@ def render_overlay_card_assets(
     out_dir: Path,
     canvas_width: int = 2560,
     canvas_height: int = 1440,
+    language: str | None = None,
 ) -> tuple[Path, Path]:
-    """Render deterministic SVG + alpha-channel PNG overlay card sized for 1440p60 compositing."""
+    """Render deterministic SVG + alpha-channel PNG overlay card sized for 1080p/1440p compositing."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    payload = json.loads(overlay.payload_json or "{}")
-    body = str(payload.get("body", ""))
-    safe_title = html.escape(overlay.title[:80])
+    title_text, body = resolve_overlay_text(overlay, language)
+    safe_title = html.escape(title_text[:80])
     safe_body = html.escape(body[:240])
 
-    svg_path = out_dir / f"{overlay.id}.svg"
-    png_path = out_dir / f"{overlay.id}.png"
+    lang_suffix = f"_{language}" if (language and language != "auto") else ""
+    svg_path = out_dir / f"{overlay.id}{lang_suffix}.svg"
+    png_path = out_dir / f"{overlay.id}{lang_suffix}.png"
 
     scale = canvas_height / 1440.0
     x0 = max(24, int(round(80 * scale)))
@@ -226,18 +264,19 @@ def render_overlay_card_assets(
         f'  <rect x="{x0}" y="{y0}" width="{box_w}" height="{box_h}" rx="{radius}" '
         f'fill="#090B12" fill-opacity="0.90" stroke="#F59E0B" stroke-width="{stroke_w}"/>\n'
         f'  <text x="{text_x}" y="{y0 + int(round(70 * scale))}" fill="#F59E0B" font-size="{title_size}" '
-        f'font-family="sans-serif" font-weight="bold">{safe_title}</text>\n'
+        f'font-family="Noto Sans CJK SC, Noto Sans CJK JP, sans-serif" font-weight="bold">{safe_title}</text>\n'
         f'  <text x="{text_x}" y="{y0 + int(round(125 * scale))}" fill="#E2E8F0" font-size="{body_size}" '
-        f'font-family="monospace">{safe_body}</text>\n'
+        f'font-family="Noto Sans CJK SC, Noto Sans CJK JP, monospace">{safe_body}</text>\n'
         f"</svg>\n"
     )
     svg_path.write_text(svg, encoding="utf-8")
 
-    # Deterministic alpha-channel PNG via Pillow with TrueType typography
+    # Deterministic alpha-channel PNG via Pillow with script-aware TrueType/CJK typography
+    eff_lang = language if (language and language != "auto") else "en"
     img = Image.new("RGBA", (canvas_width, canvas_height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    title_font = _load_overlay_font(title_size)
-    body_font = _load_overlay_font(body_size)
+    title_font = _load_overlay_font(title_size, text=title_text, language=eff_lang)
+    body_font = _load_overlay_font(body_size, text=body, language=eff_lang)
     draw.rounded_rectangle(
         [x0, y0, x0 + box_w, y0 + box_h],
         radius=radius,
@@ -247,7 +286,7 @@ def render_overlay_card_assets(
     )
     draw.text(
         (text_x, y0 + max(14, int(round(36 * scale)))),
-        overlay.title[:80],
+        title_text[:80],
         fill=(245, 158, 11, 255),
         font=title_font,
     )

@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import io
+import math
+import struct
+import wave
 from collections.abc import Callable
 from typing import Any
 
+from app.core.languages import SUPPORTED_LANGUAGE_CODES, normalize_language_code
 from app.ingest.runner import FFmpegCapabilities, MediaRunResult
-from app.llm.ollama import DirectorChapter, DirectorOverlaySuggestion, DirectorPlan, DirectorShortHook
+from app.llm.ollama import (
+    DirectorChapter,
+    DirectorOverlaySuggestion,
+    DirectorPlan,
+    DirectorShortHook,
+    LocalizedDirectorCopy,
+)
 from app.stt.provider import SilenceInterval, STTResult, TranscribedWord
 from app.vision.analyzer import ActiveSetWindow, CodeROIBox, CropKeyframe, VisionAnalysisResult, smooth_crop_track
 
@@ -90,7 +101,7 @@ class FakeSTTProvider:
         model_override: str | None = None,
     ) -> STTResult:
         return STTResult(
-            language="pt-BR" if language_hint in ("auto", "pt-BR") else "en",
+            language="pt-BR" if language_hint in ("auto", "pt-BR") else normalize_language_code(language_hint),
             words=[
                 TranscribedWord("Hoje", 0, 400, "pt-BR", 0.98),
                 TranscribedWord("vamos", 420, 820, "pt-BR", 0.97),
@@ -102,26 +113,6 @@ class FakeSTTProvider:
             ],
             silences=[SilenceInterval(1050, 1700)],
         )
-
-    async def plan_thumbnail(
-        self,
-        *,
-        archetype: str,
-        project_name: str,
-        transcript_text: str,
-        user_prompt: str,
-        language: str,
-        platform: str = "youtube",
-        style: str = "auto",
-        frame_image_path: Any | None = None,
-    ) -> dict[str, Any]:
-        return {
-            "headline": f"{project_name} // AI Hook",
-            "subheadline": f"{archetype} · {platform} ({style})",
-            "badge": f"VIDEON // {archetype.upper()}"[:24],
-            "visual_prompt": user_prompt.strip() or f"Cinematic dark studio backdrop for {archetype}, no text",
-            "frame_pct": 0.35,
-        }
 
     async def unload(self) -> None:
         self.unloaded = True
@@ -150,26 +141,6 @@ class FakeVisionAnalyzer:
             else [],
         )
 
-    async def plan_thumbnail(
-        self,
-        *,
-        archetype: str,
-        project_name: str,
-        transcript_text: str,
-        user_prompt: str,
-        language: str,
-        platform: str = "youtube",
-        style: str = "auto",
-        frame_image_path: Any | None = None,
-    ) -> dict[str, Any]:
-        return {
-            "headline": f"{project_name} // AI Hook",
-            "subheadline": f"{archetype} · {platform} ({style})",
-            "badge": f"VIDEON // {archetype.upper()}"[:24],
-            "visual_prompt": user_prompt.strip() or f"Cinematic dark studio backdrop for {archetype}, no text",
-            "frame_pct": 0.35,
-        }
-
     async def unload(self) -> None:
         self.unloaded = True
 
@@ -177,6 +148,7 @@ class FakeVisionAnalyzer:
 class FakeLLMProvider:
     def __init__(self) -> None:
         self.unloaded = False
+        self.translated_calls = 0
 
     async def list_models(self) -> list[str]:
         return ["qwe3.5-fast", "qwen3.5", "qwen3-coder", "llama3.1"]
@@ -191,6 +163,7 @@ class FakeLLMProvider:
         keyframe_paths: list[Any] | None = None,
     ) -> DirectorPlan:
         return DirectorPlan(
+            source_language=normalize_language_code(language),
             summary_en=f"Edited {archetype} session at 1440p 60fps.",
             summary_pt=f"Sessão {archetype} editada em 1440p 60fps.",
             seo_titles_en=["Building Local AI Video Studio in 1440p 60fps"],
@@ -217,6 +190,31 @@ class FakeLLMProvider:
             ],
         )
 
+    async def translate_cues_and_metadata(
+        self,
+        *,
+        source_language: str,
+        target_languages: list[str],
+        cues: list[tuple[int, str]],
+        base_copy: LocalizedDirectorCopy,
+    ) -> tuple[dict[str, LocalizedDirectorCopy], dict[str, dict[int, str]]]:
+        self.translated_calls += 1
+        out_meta: dict[str, LocalizedDirectorCopy] = {}
+        out_cues: dict[str, dict[int, str]] = {}
+        for tgt in target_languages:
+            norm = normalize_language_code(tgt)
+            if norm == normalize_language_code(source_language):
+                continue
+            out_meta[norm] = LocalizedDirectorCopy(
+                summary=f"[{norm}] {base_copy.summary}",
+                seo_titles=[f"[{norm}] {t}" for t in base_copy.seo_titles],
+                chapters=list(base_copy.chapters),
+                shorts=list(base_copy.shorts),
+                overlays=list(base_copy.overlays),
+            )
+            out_cues[norm] = {idx: f"[{norm}] {txt}" for idx, txt in cues}
+        return out_meta, out_cues
+
     async def plan_thumbnail(
         self,
         *,
@@ -236,6 +234,56 @@ class FakeLLMProvider:
             "visual_prompt": user_prompt.strip() or f"Cinematic dark studio backdrop for {archetype}, no text",
             "frame_pct": 0.35,
         }
+
+    async def unload(self) -> None:
+        self.unloaded = True
+
+
+class FakeTTSRouter:
+    """Deterministic local TTS router producing valid 24 kHz mono PCM16 WAV sine bursts."""
+
+    def __init__(self, *, ready_map: dict[str, str] | None = None, duration_sec: float = 0.6) -> None:
+        self._ready_map = ready_map or {
+            code: ("piper" if code == "de" else "kokoro") for code in SUPPORTED_LANGUAGE_CODES
+        }
+        self._duration_sec = duration_sec
+        self.calls: list[tuple[str, str]] = []
+        self.unloaded = False
+
+    def readiness(self) -> dict[str, str]:
+        return dict(self._ready_map)
+
+    def resolve_engine(self, language: str) -> str:
+        norm = normalize_language_code(language)
+        status = self._ready_map.get(norm, "missing")
+        if status == "missing":
+            raise RuntimeError(
+                f"Local TTS backend for '{norm}' is not installed. "
+                f"Run `uv run videon models --download --lang {norm}`."
+            )
+        return status
+
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        language: str,
+        voice: str | None = None,
+        speed: float = 1.0,
+    ) -> bytes:
+        _ = (voice, speed)
+        self.resolve_engine(language)
+        self.calls.append((normalize_language_code(language), text))
+        sr = 24000
+        n = max(240, int(sr * self._duration_sec))
+        samples = [int(8000.0 * math.sin(2.0 * math.pi * 440.0 * i / sr)) for i in range(n)]
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(struct.pack(f"<{n}h", *samples))
+        return buf.getvalue()
 
     async def unload(self) -> None:
         self.unloaded = True

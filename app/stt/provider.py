@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from app.core.languages import EN_FILLERS, get_language_spec, normalize_language_code, to_whisper_language
 from app.ingest.runner import MediaRunner
 
 
@@ -48,17 +49,13 @@ class STTProvider(Protocol):
     async def unload(self) -> None: ...
 
 
-_FILLER_TOKENS = {"um", "uh", "é", "tipo", "hã", "ahm", "like", "you know"}
-
-
 def build_initial_prompt(language_hint: str, tech_glossary: list[str] | None) -> str:
-    """Build bilingual code-switching prompt biasing faster-whisper toward tech/gaming terms."""
+    """Build multilingual code-switching prompt biasing faster-whisper toward tech/domain terms."""
     terms = ", ".join(tech_glossary or ["FastAPI", "SQLite", "Docker", "NVENC", "DaVinci Resolve", "FPS"])
-    if language_hint == "pt-BR":
-        return f"Transcrição em português brasileiro com termos técnicos em inglês: {terms}."
-    if language_hint == "en":
-        return f"English technical and gaming commentary transcript: {terms}."
-    return f"Bilingual Portuguese (pt-BR) and English technical/gaming transcript: {terms}."
+    if language_hint and language_hint.strip().lower() != "auto":
+        spec = get_language_spec(language_hint)
+        return f"{spec.stt_prompt_prefix}: {terms}."
+    return f"Multilingual creator transcript (EN/PT-BR/ES/DE/ZH/FR/IT) preserving technical terms: {terms}."
 
 
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9.]+)")
@@ -72,7 +69,7 @@ async def ffmpeg_silencedetect_fallback(
     language_hint: str = "auto",
 ) -> STTResult:
     """Zero-extra fallback detecting real silence intervals via FFmpeg silencedetect."""
-    detected_lang = "pt-BR" if language_hint == "pt-BR" else "en"
+    detected_lang = normalize_language_code(language_hint) if language_hint != "auto" else "en"
     if runner is None or not runner.capabilities().ffmpeg_available:
         return STTResult(language=detected_lang, words=[], silences=[])
     try:
@@ -142,10 +139,11 @@ class FasterWhisperSTTProvider:
                     except Exception:  # noqa: BLE001
                         continue
             if self._model is None:
-                return STTResult(language="pt-BR" if language_hint == "pt-BR" else "en", words=[], silences=[])
+                fallback_lang = normalize_language_code(language_hint) if language_hint != "auto" else "en"
+                return STTResult(language=fallback_lang, words=[], silences=[])
 
         prompt = build_initial_prompt(language_hint, tech_glossary)
-        lang_arg = None if language_hint == "auto" else ("pt" if language_hint == "pt-BR" else "en")
+        lang_arg = to_whisper_language(language_hint)
         try:
             segments, info = self._model.transcribe(
                 media_path,
@@ -168,10 +166,11 @@ class FasterWhisperSTTProvider:
                 )
                 seg_list = list(segments)
             else:
-                detected_fallback = "pt-BR" if language_hint == "pt-BR" else "en"
+                detected_fallback = normalize_language_code(language_hint) if language_hint != "auto" else "en"
                 return STTResult(language=detected_fallback, words=[], silences=[])
 
-        detected = "pt-BR" if getattr(info, "language", "en") == "pt" else "en"
+        detected = normalize_language_code(getattr(info, "language", "en"))
+        filler_set = get_language_spec(detected).filler_tokens | EN_FILLERS
         words: list[TranscribedWord] = []
         silences: list[SilenceInterval] = []
         prev_end = 0
@@ -192,7 +191,7 @@ class FasterWhisperSTTProvider:
                         end_ms=e_ms,
                         language=detected,
                         confidence=float(getattr(w, "probability", 0.9)),
-                        is_filler=tok.lower().strip(",.!?") in _FILLER_TOKENS,
+                        is_filler=tok.lower().strip(",.!?。，！？") in filler_set,
                     )
                 )
         return STTResult(language=detected, words=words, silences=silences)
