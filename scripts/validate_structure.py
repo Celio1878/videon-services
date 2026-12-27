@@ -11,6 +11,7 @@ from pathlib import Path
 SERVICE_ROOT = Path(__file__).resolve().parent.parent
 
 REQUIRED_SERVICE_FILES = [
+    "ARCHITECTURE.md",
     "LICENSE",
     "NOTICE",
     "README.md",
@@ -59,6 +60,68 @@ REQUIRED_SERVICE_FILES = [
 FORBIDDEN_LICENSE_PACKAGES = ("robust-video-matting", "rvm", "rmbg", "bria-rmbg", "python-mlt")
 
 
+ALLOWED_CLASS_BASES = {
+    "SQLModel",
+    "BaseModel",
+    "BaseSettings",
+    "Protocol",
+    "TypedDict",
+    "NamedTuple",
+    "Exception",
+    "RuntimeError",
+}
+
+
+def _class_base_names(node: ast.ClassDef) -> set[str]:
+    names: set[str] = set()
+    for base in node.bases:
+        if isinstance(base, ast.Name):
+            names.add(base.id)
+        elif isinstance(base, ast.Attribute):
+            names.add(base.attr)
+    return names
+
+
+def _is_dataclass_decorated(node: ast.ClassDef) -> bool:
+    for dec in node.decorator_list:
+        if isinstance(dec, ast.Name) and dec.id in ("dataclass", "_dc"):
+            return True
+        if isinstance(dec, ast.Call):
+            if isinstance(dec.func, ast.Name) and dec.func.id in ("dataclass", "_dc"):
+                return True
+            if isinstance(dec.func, ast.Attribute) and dec.func.attr == "dataclass":
+                return True
+    return False
+
+
+def _validate_functions_over_classes(errors: list[str]) -> None:
+    """Enforce zero behavior classes across app/ and tests/ (allow schemas, exceptions, Protocols, dataclasses)."""
+    for sub in ("app", "tests"):
+        target_dir = SERVICE_ROOT / sub
+        if not target_dir.exists():
+            continue
+        for py_file in sorted(target_dir.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            rel = py_file.relative_to(SERVICE_ROOT)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ClassDef):
+                    continue
+                bases = _class_base_names(node)
+                is_dc = _is_dataclass_decorated(node)
+                if not is_dc and not (bases & ALLOWED_CLASS_BASES):
+                    errors.append(
+                        f"Disallowed class {rel}:{node.lineno} class {node.name} — "
+                        "use functions/closure factories instead of classes."
+                    )
+                    continue
+                methods = [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+                if methods and "Protocol" not in bases and "BaseSettings" not in bases:
+                    errors.append(
+                        f"Class with behavior methods {rel}:{node.lineno} class {node.name} ({', '.join(methods)}) — "
+                        "move behavior to module functions or closure factories."
+                    )
+
+
 def validate_service() -> list[str]:
     errors: list[str] = []
     for rel in REQUIRED_SERVICE_FILES:
@@ -87,6 +150,7 @@ def validate_service() -> list[str]:
                 for kw in node.keywords:
                     if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
                         errors.append(f"Forbidden shell=True subprocess call in {py_file.relative_to(SERVICE_ROOT)}")
+    _validate_functions_over_classes(errors)
     return errors
 
 

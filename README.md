@@ -44,4 +44,4 @@ uv run videon restore ./backups/<file>.db
 uv run videon prune-cache --max-gb 20
 ```
 
-See the full walkthrough in [`aldeon/docs/videon/USER_GUIDE.md`](../../docs/videon/USER_GUIDE.md).
+See the standalone backend specification in [`ARCHITECTURE.md`](ARCHITECTURE.md) (functional functions-over-classes architecture enforced by AST audit in `scripts/validate_structure.py`) and the full walkthrough in [`aldeon/docs/videon/USER_GUIDE.md`](../../docs/videon/USER_GUIDE.md).
