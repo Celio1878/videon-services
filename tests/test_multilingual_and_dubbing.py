@@ -28,14 +28,20 @@ from app.core.languages import (
 from app.extras.thumbnails import composite_social_thumbnail
 from app.graphics.renderer import build_ass_subtitles, remap_cues_to_clips, render_overlay_card_assets
 from app.graphics.typography import resolve_cjk_font_face, wrap_text_multilingual
-from app.jobs.vram import RTX3070VRAMStageManager
+from app.jobs.vram import create_vram_stage_manager
 from app.main import create_app
 from app.models.schema import CaptionCue, OverlayElement, TimelineClip
 from app.recipes.director import build_subtitle_files
 from app.stt.provider import build_initial_prompt
 from app.tts.dubbing import synthesize_synced_dub_track
-from app.tts.providers import TTSRouter
-from tests.fakes import FakeLLMProvider, FakeMediaRunner, FakeSTTProvider, FakeTTSRouter, FakeVisionAnalyzer
+from app.tts.providers import create_tts_router
+from tests.fakes import (
+    create_fake_llm_provider,
+    create_fake_media_runner,
+    create_fake_stt_provider,
+    create_fake_tts_router,
+    create_fake_vision_analyzer,
+)
 
 
 def test_language_registry_normalization_and_helpers() -> None:
@@ -196,13 +202,13 @@ def test_alembic_0005_and_init_db_additive_migration(tmp_path: Path, monkeypatch
 
 
 def test_api_languages_translate_cue_edit_and_workout_set_rename(tmp_settings: Settings) -> None:
-    fake_tts = FakeTTSRouter()
+    fake_tts = create_fake_tts_router()
     app = create_app(
         tmp_settings,
-        media_runner=FakeMediaRunner(),
-        stt_provider=FakeSTTProvider(),
-        vision_analyzer=FakeVisionAnalyzer(),
-        llm_provider=FakeLLMProvider(),
+        media_runner=create_fake_media_runner(),
+        stt_provider=create_fake_stt_provider(),
+        vision_analyzer=create_fake_vision_analyzer(),
+        llm_provider=create_fake_llm_provider(),
         tts_router=fake_tts,
     )
     client = TestClient(app)
@@ -280,7 +286,7 @@ def test_api_languages_translate_cue_edit_and_workout_set_rename(tmp_settings: S
 
 
 def test_tts_fail_fast_when_missing(tmp_settings: Settings) -> None:
-    missing_router = TTSRouter(tmp_settings)
+    missing_router = create_tts_router(tmp_settings)
     # In test temp dirs no Piper binary or Kokoro package is guaranteed
     if missing_router.readiness()["de"] == "missing":
         with pytest.raises(RuntimeError, match="videon models --download --lang de"):
@@ -288,11 +294,11 @@ def test_tts_fail_fast_when_missing(tmp_settings: Settings) -> None:
 
     app = create_app(
         tmp_settings,
-        media_runner=FakeMediaRunner(),
-        stt_provider=FakeSTTProvider(),
-        vision_analyzer=FakeVisionAnalyzer(),
-        llm_provider=FakeLLMProvider(),
-        tts_router=FakeTTSRouter(ready_map={c: "missing" for c in SUPPORTED_LANGUAGE_CODES}),
+        media_runner=create_fake_media_runner(),
+        stt_provider=create_fake_stt_provider(),
+        vision_analyzer=create_fake_vision_analyzer(),
+        llm_provider=create_fake_llm_provider(),
+        tts_router=create_fake_tts_router(ready_map={c: "missing" for c in SUPPORTED_LANGUAGE_CODES}),
     )
     client = TestClient(app)
     src = tmp_settings.media_roots[0] / "vid.mp4"
@@ -309,11 +315,11 @@ def test_tts_fail_fast_when_missing(tmp_settings: Settings) -> None:
 def test_delete_project_removes_custom_export_folder_and_preserves_shared_files(tmp_settings: Settings) -> None:
     app = create_app(
         tmp_settings,
-        media_runner=FakeMediaRunner(),
-        stt_provider=FakeSTTProvider(),
-        vision_analyzer=FakeVisionAnalyzer(),
-        llm_provider=FakeLLMProvider(),
-        tts_router=FakeTTSRouter(),
+        media_runner=create_fake_media_runner(),
+        stt_provider=create_fake_stt_provider(),
+        vision_analyzer=create_fake_vision_analyzer(),
+        llm_provider=create_fake_llm_provider(),
+        tts_router=create_fake_tts_router(),
     )
     client = TestClient(app)
 
@@ -400,8 +406,8 @@ async def test_real_ffmpeg_dubbing_mix_modes_and_multitrack_tags(tmp_path: Path)
         scratch_dir=tmp_path / "scratch",
         export_dir=tmp_path / "exports",
     )
-    fake_tts = FakeTTSRouter(duration_sec=0.5)
-    vram = RTX3070VRAMStageManager()
+    fake_tts = create_fake_tts_router(duration_sec=0.5)
+    vram = create_vram_stage_manager()
     cues = [CaptionCue(project_id="p1", language="en", start_ms=100, end_ms=900, text="Hello")]
     dub_wav = await synthesize_synced_dub_track(
         vram=vram,
@@ -416,9 +422,9 @@ async def test_real_ffmpeg_dubbing_mix_modes_and_multitrack_tags(tmp_path: Path)
 
     app = create_app(
         settings,
-        stt_provider=FakeSTTProvider(),
-        vision_analyzer=FakeVisionAnalyzer(),
-        llm_provider=FakeLLMProvider(),
+        stt_provider=create_fake_stt_provider(),
+        vision_analyzer=create_fake_vision_analyzer(),
+        llm_provider=create_fake_llm_provider(),
         tts_router=fake_tts,
     )
     client = TestClient(app)

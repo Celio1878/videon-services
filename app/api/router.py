@@ -61,7 +61,7 @@ from app.graphics.renderer import (
     slice_cues_for_window,
 )
 from app.ingest import explorer as media_explorer
-from app.ingest.proxy import ScratchCacheManager, generate_scrub_proxy_and_waveform
+from app.ingest.proxy import ScratchCacheHandle, generate_scrub_proxy_and_waveform
 from app.ingest.scanner import scan_media_assets
 from app.ingest.sync import compute_audio_lag_ms, extract_mono_wav_for_sync, read_mono_wav_float32
 from app.jobs.queue import JobCancelledError
@@ -142,7 +142,15 @@ from app.recipes.director import (
     collect_workout_candidate_windows,
 )
 from app.recipes.registry import build_default_postprod_dict, get_recipe_spec, list_recipe_summaries
-from app.render.compiler import ClipSegmentSpec, FFmpegFiltergraphBuilder, RenderSpec
+from app.render.compiler import (
+    ClipSegmentSpec,
+    RenderSpec,
+    build_clip_segment_command,
+    build_concat_finalize_command,
+    build_master_command,
+    build_resolve_linux_dnxhr_command,
+    build_vidstab_detect_command,
+)
 from app.timeline.edl import _sync_clip_linked_overlays, apply_timeline_edit, redo_revision, undo_revision
 
 router = APIRouter()
@@ -862,7 +870,7 @@ async def sync_audio_tracks(project_id: str, payload: SyncRequest, request: Requ
 
 @router.post("/api/projects/{project_id}/proxies", response_model=list[MediaAssetResponse], tags=["ingest"])
 async def build_proxies(project_id: str, request: Request) -> list[MediaAssetResponse]:
-    cache_mgr: ScratchCacheManager = request.app.state.scratch_cache
+    cache_mgr: ScratchCacheHandle = request.app.state.scratch_cache
     with Session(request.app.state.engine) as session:
         assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
         if not assets:
@@ -2174,7 +2182,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                         if queue.is_cancelled(job.id):
                             raise JobCancelledError()
                         seg_file = seg_dir / f"seg_{seg_idx:04d}.mp4"
-                        seg_cmd = FFmpegFiltergraphBuilder.build_clip_segment_command(
+                        seg_cmd = build_clip_segment_command(
                             cs,
                             render_spec,
                             seg_file,
@@ -2224,11 +2232,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                             )
                         trf_path = seg_dir / "transforms.trf"
                         shakiness = 7 if post_cfg.stabilize_video == "strong" else 4
-                        await _exec_ffmpeg(
-                            FFmpegFiltergraphBuilder.build_vidstab_detect_command(
-                                stab_src, trf_path, shakiness=shakiness
-                            )
-                        )
+                        await _exec_ffmpeg(build_vidstab_detect_command(stab_src, trf_path, shakiness=shakiness))
                         final_spec = RenderSpec(
                             **{
                                 **render_spec.__dict__,
@@ -2236,7 +2240,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                             }
                         )
 
-                    finalize_cmd = FFmpegFiltergraphBuilder.build_concat_finalize_command(
+                    finalize_cmd = build_concat_finalize_command(
                         concat_txt,
                         final_spec,
                         caps,
@@ -2245,7 +2249,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                     )
                     await _exec_ffmpeg(finalize_cmd)
             else:
-                master_args = FFmpegFiltergraphBuilder.build_master_command(render_spec, caps)
+                master_args = build_master_command(render_spec, caps)
                 await _exec_ffmpeg(master_args)
             if not master_out.exists():
                 master_out.write_bytes(b"")
@@ -2297,7 +2301,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                         encoding="utf-8",
                     )
                     sh_burn_ass = sh_ass_path
-                sh_args = FFmpegFiltergraphBuilder.build_master_command(
+                sh_args = build_master_command(
                     RenderSpec(
                         input_path=Path(sh_asset.source_path),
                         output_path=sh_out,
@@ -2410,7 +2414,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 stem = Path(asset.source_path).stem
                 out_name = f"{stem}_dnxhr.mov" if stem_counts[stem] == 1 else f"{stem}_{idx + 1}_dnxhr.mov"
                 mov_out = dnx_dir / out_name
-                dnx_args = FFmpegFiltergraphBuilder.build_resolve_linux_dnxhr_command(Path(asset.source_path), mov_out)
+                dnx_args = build_resolve_linux_dnxhr_command(Path(asset.source_path), mov_out)
                 await _exec_ffmpeg(dnx_args)
                 if not mov_out.exists():
                     mov_out.write_bytes(b"")
@@ -2456,7 +2460,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                     "dub_mix_mode": "replace_voice",
                 }
             )
-            await _exec_ffmpeg(FFmpegFiltergraphBuilder.build_master_command(loc_spec, caps))
+            await _exec_ffmpeg(build_master_command(loc_spec, caps))
             if not loc_out.exists():
                 loc_out.write_bytes(b"")
             loc_res_label = "1440p 60fps" if payload.preset == "1440p60" else "1080p 60fps"
@@ -2756,7 +2760,7 @@ async def regenerate_thumbnail(
         }
         if error_message is not None:
             event["error"] = error_message
-        await queue._bus.publish(event)
+        await request.app.state.job_bus.publish(event)
 
     backdrop_jpg: Path | None = None
     secondary_jpg: Path | None = None

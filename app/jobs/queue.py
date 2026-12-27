@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 
 from fastapi import WebSocket
 from sqlalchemy.engine import Engine
@@ -19,42 +20,85 @@ class JobCancelledError(Exception):
     """Raised when an active job is cancelled between pipeline stages."""
 
 
-class JobEventBus:
-    """In-memory WebSocket broadcast hub for `/ws/jobs` live progress updates."""
+class StartStageFn(Protocol):
+    async def __call__(
+        self,
+        job_id: str,
+        *,
+        stage_name: str,
+        progress_pct: float,
+        vram_used_gb: float = 0.0,
+    ) -> None: ...
 
-    def __init__(self) -> None:
-        self._connections: set[WebSocket] = set()
 
-    async def connect(self, ws: WebSocket) -> None:
+class RecordStageFn(Protocol):
+    async def __call__(
+        self,
+        job_id: str,
+        *,
+        stage_name: str,
+        progress_pct: float,
+        vram_used_gb: float,
+        output: dict[str, Any],
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class JobEventBusHandle:
+    """Zero-method handle for the in-memory WebSocket broadcast hub."""
+
+    connect: Callable[[WebSocket], Awaitable[None]]
+    disconnect: Callable[[WebSocket], None]
+    publish: Callable[[dict[str, Any]], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class DurableJobQueueHandle:
+    """Zero-method handle managing RenderJob lifecycle, checkpoints, and crash recovery."""
+
+    recover_interrupted_jobs: Callable[[], int]
+    create_job: Callable[[str, str], RenderJob]
+    register_process: Callable[[str, Any], None]
+    unregister_process: Callable[[str, Any], None]
+    cancel_job: Callable[[str], RenderJob | None]
+    is_cancelled: Callable[[str], bool]
+    get_completed_stages: Callable[[str], dict[str, dict[str, Any]]]
+    start_stage: StartStageFn
+    record_stage: RecordStageFn
+    run_job: Callable[[str, Callable[[], Awaitable[dict[str, Any]]]], Awaitable[RenderJob]]
+
+
+def create_job_event_bus() -> JobEventBusHandle:
+    """Create an in-memory WebSocket broadcast hub for `/ws/jobs` live progress updates."""
+    connections: set[WebSocket] = set()
+
+    async def connect(ws: WebSocket) -> None:
         await ws.accept()
-        self._connections.add(ws)
+        connections.add(ws)
 
-    def disconnect(self, ws: WebSocket) -> None:
-        self._connections.discard(ws)
+    def disconnect(ws: WebSocket) -> None:
+        connections.discard(ws)
 
-    async def publish(self, event: dict[str, Any]) -> None:
+    async def publish(event: dict[str, Any]) -> None:
         stale: list[WebSocket] = []
-        for ws in list(self._connections):
+        for ws in list(connections):
             try:
                 await ws.send_json(event)
             except Exception:  # noqa: BLE001
                 stale.append(ws)
         for ws in stale:
-            self.disconnect(ws)
+            disconnect(ws)
+
+    return JobEventBusHandle(connect=connect, disconnect=disconnect, publish=publish)
 
 
-class DurableJobQueue:
-    """Manages RenderJob lifecycle, PipelineStageCheckpoint persistence, and crash recovery."""
+def create_durable_job_queue(engine: Engine, bus: JobEventBusHandle) -> DurableJobQueueHandle:
+    """Create a SQLite-backed durable job queue with checkpoint resume and cancellation."""
+    cancelled: set[str] = set()
+    active_procs: dict[str, set[Any]] = {}
 
-    def __init__(self, engine: Engine, bus: JobEventBus) -> None:
-        self._engine = engine
-        self._bus = bus
-        self._cancelled: set[str] = set()
-        self._active_procs: dict[str, set[Any]] = {}
-
-    def recover_interrupted_jobs(self) -> int:
-        """Mark interrupted `running` jobs from a previous crash as `queued` for checkpoint resume."""
-        with Session(self._engine) as session:
+    def recover_interrupted_jobs() -> int:
+        with Session(engine) as session:
             running = list(session.exec(select(RenderJob).where(RenderJob.status == "running")).all())
             for job in running:
                 job.status = "queued"
@@ -64,33 +108,33 @@ class DurableJobQueue:
             session.commit()
             return len(running)
 
-    def create_job(self, project_id: str, job_type: str) -> RenderJob:
-        with Session(self._engine) as session:
+    def create_job(project_id: str, job_type: str) -> RenderJob:
+        with Session(engine) as session:
             job = RenderJob(project_id=project_id, job_type=job_type, status="queued", current_stage="queued")
             session.add(job)
             session.commit()
             session.refresh(job)
             return job
 
-    def register_process(self, job_id: str, proc: Any) -> None:
-        self._active_procs.setdefault(job_id, set()).add(proc)
+    def register_process(job_id: str, proc: Any) -> None:
+        active_procs.setdefault(job_id, set()).add(proc)
 
-    def unregister_process(self, job_id: str, proc: Any) -> None:
-        procs = self._active_procs.get(job_id)
+    def unregister_process(job_id: str, proc: Any) -> None:
+        procs = active_procs.get(job_id)
         if not procs:
             return
         procs.discard(proc)
         if not procs:
-            self._active_procs.pop(job_id, None)
+            active_procs.pop(job_id, None)
 
-    def cancel_job(self, job_id: str) -> RenderJob | None:
-        self._cancelled.add(job_id)
-        for proc in list(self._active_procs.get(job_id, ())):
+    def cancel_job(job_id: str) -> RenderJob | None:
+        cancelled.add(job_id)
+        for proc in list(active_procs.get(job_id, ())):
             try:
                 proc.terminate()
             except ProcessLookupError:
                 pass
-        with Session(self._engine) as session:
+        with Session(engine) as session:
             job = session.get(RenderJob, job_id)
             if not job:
                 return None
@@ -101,11 +145,11 @@ class DurableJobQueue:
             session.refresh(job)
             return job
 
-    def is_cancelled(self, job_id: str) -> bool:
-        return job_id in self._cancelled
+    def is_cancelled(job_id: str) -> bool:
+        return job_id in cancelled
 
-    def get_completed_stages(self, job_id: str) -> dict[str, dict[str, Any]]:
-        with Session(self._engine) as session:
+    def get_completed_stages(job_id: str) -> dict[str, dict[str, Any]]:
+        with Session(engine) as session:
             rows = list(
                 session.exec(
                     select(PipelineStageCheckpoint).where(
@@ -117,7 +161,6 @@ class DurableJobQueue:
             return {r.stage_name: json.loads(r.output_json) for r in rows}
 
     async def start_stage(
-        self,
         job_id: str,
         *,
         stage_name: str,
@@ -126,7 +169,7 @@ class DurableJobQueue:
     ) -> None:
         project_id = ""
         job_type = ""
-        with Session(self._engine) as session:
+        with Session(engine) as session:
             job = session.get(RenderJob, job_id)
             if job:
                 project_id = job.project_id
@@ -138,7 +181,7 @@ class DurableJobQueue:
                 job.updated_at = datetime.now(tz=UTC)
                 session.add(job)
                 session.commit()
-        await self._bus.publish(
+        await bus.publish(
             {
                 "job_id": job_id,
                 "project_id": project_id,
@@ -152,7 +195,6 @@ class DurableJobQueue:
         )
 
     async def record_stage(
-        self,
         job_id: str,
         *,
         stage_name: str,
@@ -162,7 +204,7 @@ class DurableJobQueue:
     ) -> None:
         project_id = ""
         job_type = ""
-        with Session(self._engine) as session:
+        with Session(engine) as session:
             job = session.get(RenderJob, job_id)
             if job:
                 project_id = job.project_id
@@ -183,7 +225,7 @@ class DurableJobQueue:
                 )
             )
             session.commit()
-        await self._bus.publish(
+        await bus.publish(
             {
                 "job_id": job_id,
                 "project_id": project_id,
@@ -197,11 +239,10 @@ class DurableJobQueue:
         )
 
     async def run_job(
-        self,
         job_id: str,
         runner_fn: Callable[[], Awaitable[dict[str, Any]]],
     ) -> RenderJob:
-        with Session(self._engine) as session:
+        with Session(engine) as session:
             job = session.get(RenderJob, job_id)
             if not job:
                 raise KeyError(f"Job not found: {job_id}")
@@ -214,7 +255,7 @@ class DurableJobQueue:
             session.add(job)
             session.commit()
 
-        await self._bus.publish(
+        await bus.publish(
             {
                 "job_id": job_id,
                 "project_id": project_id,
@@ -229,10 +270,10 @@ class DurableJobQueue:
 
         try:
             result = await runner_fn()
-            with Session(self._engine) as session:
+            with Session(engine) as session:
                 job = session.get(RenderJob, job_id)
                 assert job is not None
-                if self.is_cancelled(job_id):
+                if is_cancelled(job_id):
                     job.status = "cancelled"
                     job.current_stage = "cancelled"
                 else:
@@ -244,7 +285,7 @@ class DurableJobQueue:
                 session.add(job)
                 session.commit()
                 session.refresh(job)
-                await self._bus.publish(
+                await bus.publish(
                     {
                         "job_id": job_id,
                         "project_id": job.project_id,
@@ -257,7 +298,7 @@ class DurableJobQueue:
                 )
                 return job
         except JobCancelledError:
-            with Session(self._engine) as session:
+            with Session(engine) as session:
                 job = session.get(RenderJob, job_id)
                 assert job is not None
                 job.status = "cancelled"
@@ -266,7 +307,7 @@ class DurableJobQueue:
                 session.add(job)
                 session.commit()
                 session.refresh(job)
-                await self._bus.publish(
+                await bus.publish(
                     {
                         "job_id": job_id,
                         "project_id": job.project_id,
@@ -278,10 +319,10 @@ class DurableJobQueue:
                 )
                 return job
         except asyncio.CancelledError:
-            self.cancel_job(job_id)
+            cancel_job(job_id)
             raise
         except Exception as exc:  # noqa: BLE001
-            with Session(self._engine) as session:
+            with Session(engine) as session:
                 job = session.get(RenderJob, job_id)
                 assert job is not None
                 job.status = "failed"
@@ -290,7 +331,7 @@ class DurableJobQueue:
                 session.add(job)
                 session.commit()
                 session.refresh(job)
-                await self._bus.publish(
+                await bus.publish(
                     {
                         "job_id": job_id,
                         "project_id": job.project_id,
@@ -300,3 +341,16 @@ class DurableJobQueue:
                     }
                 )
                 return job
+
+    return DurableJobQueueHandle(
+        recover_interrupted_jobs=recover_interrupted_jobs,
+        create_job=create_job,
+        register_process=register_process,
+        unregister_process=unregister_process,
+        cancel_job=cancel_job,
+        is_cancelled=is_cancelled,
+        get_completed_stages=get_completed_stages,
+        start_stage=start_stage,
+        record_stage=record_stage,
+        run_job=run_job,
+    )

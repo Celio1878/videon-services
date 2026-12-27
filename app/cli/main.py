@@ -15,8 +15,8 @@ from sqlmodel import Session
 from app.core.config import get_settings
 from app.core.db import backup_database, check_db_integrity, create_db_engine, ensure_secure_dirs, restore_database
 from app.extras.thumbnails import detect_thumbnail_backends, download_thumbnail_model
-from app.ingest.proxy import ScratchCacheManager
-from app.ingest.runner import SubprocessFFmpegRunner
+from app.ingest.proxy import create_scratch_cache
+from app.ingest.runner import create_subprocess_ffmpeg_runner
 from app.main import create_app
 from app.tts.models import check_models_status, download_piper_models
 from app.tts.providers import probe_tts_language_readiness
@@ -29,7 +29,7 @@ def doctor(json_out: bool = typer.Option(False, "--json", help="Emit JSON diagno
     """Verify local FFmpeg/NVENC, Ollama /api/tags, SQLite WAL, and scratch disk readiness."""
     cfg = get_settings()
     ensure_secure_dirs(cfg)
-    caps = SubprocessFFmpegRunner().capabilities()
+    caps = create_subprocess_ffmpeg_runner().capabilities()
     ollama_models: list[str] = []
     ollama_ok = False
     try:
@@ -112,7 +112,7 @@ def prune_cache(max_gb: float = typer.Option(20.0, "--max-gb")) -> None:
     """Evict LRU scratch proxy/waveform files above quota."""
     cfg = get_settings()
     engine = create_db_engine(cfg)
-    mgr = ScratchCacheManager(cfg.scratch_dir, max_gb=max_gb)
+    mgr = create_scratch_cache(cfg.scratch_dir, max_gb=max_gb)
     with Session(engine) as session:
         evicted = mgr.prune_lru(session)
     typer.echo(f"Evicted {evicted} scratch cache entries.")

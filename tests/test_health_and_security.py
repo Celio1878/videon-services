@@ -10,7 +10,12 @@ from fastapi.testclient import TestClient
 from app.core.config import Settings
 from app.core.security import sanitize_ffmpeg_arg, sanitize_untrusted_text, validate_filter_text
 from app.main import create_app
-from tests.fakes import FakeLLMProvider, FakeMediaRunner, FakeSTTProvider, FakeVisionAnalyzer
+from tests.fakes import (
+    create_fake_llm_provider,
+    create_fake_media_runner,
+    create_fake_stt_provider,
+    create_fake_vision_analyzer,
+)
 
 
 def test_health_and_ready_endpoints(client: TestClient) -> None:
@@ -78,10 +83,10 @@ def test_lan_mode_requires_qr_paired_hmac_device_token(tmp_settings: Settings) -
     tmp_settings.lan_mode = True
     app = create_app(
         tmp_settings,
-        media_runner=FakeMediaRunner(),
-        stt_provider=FakeSTTProvider(),
-        vision_analyzer=FakeVisionAnalyzer(),
-        llm_provider=FakeLLMProvider(),
+        media_runner=create_fake_media_runner(),
+        stt_provider=create_fake_stt_provider(),
+        vision_analyzer=create_fake_vision_analyzer(),
+        llm_provider=create_fake_llm_provider(),
     )
     with TestClient(app) as tc:
         # Unauthenticated LAN call fails, yet still carries CORS headers for allowed localhost:3000 origin

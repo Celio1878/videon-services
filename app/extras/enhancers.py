@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from app.ingest.runner import MediaRunner
-from app.jobs.vram import RTX3070VRAMStageManager
+from app.jobs.vram import VRAMStageHandle
 from app.recipes.registry import get_recipe_spec
 
 
@@ -47,7 +47,7 @@ def plan_upscale_strategy(
 
 
 async def run_super_resolution_stage(
-    vram: RTX3070VRAMStageManager,
+    vram: VRAMStageHandle,
     *,
     archetype: str,
     requested_upscaler: str,
@@ -66,7 +66,7 @@ async def run_super_resolution_stage(
 
 
 async def run_frame_interpolation_stage(
-    vram: RTX3070VRAMStageManager,
+    vram: VRAMStageHandle,
     *,
     source_fps: float,
     enabled: bool,
@@ -79,7 +79,7 @@ async def run_frame_interpolation_stage(
 
 
 async def run_webcam_matting_stage(
-    vram: RTX3070VRAMStageManager,
+    vram: VRAMStageHandle,
     *,
     mode: str,
 ) -> str:
@@ -183,7 +183,7 @@ def generate_thumbnail_png(
 
 
 async def synthesize_adr_voiceover_stage(
-    vram: RTX3070VRAMStageManager,
+    vram: VRAMStageHandle,
     *,
     language: str,
     text: str,
@@ -199,9 +199,9 @@ async def synthesize_adr_voiceover_stage(
         return None
     if tts_router is None:
         from app.core.config import get_settings
-        from app.tts.providers import TTSRouter
+        from app.tts.providers import create_tts_router
 
-        tts_router = TTSRouter(get_settings())
+        tts_router = create_tts_router(get_settings())
     from app.models.schema import CaptionCue
     from app.tts.dubbing import synthesize_synced_dub_track
 

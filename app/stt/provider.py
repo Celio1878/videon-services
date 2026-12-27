@@ -96,56 +96,69 @@ async def ffmpeg_silencedetect_fallback(
     return STTResult(language=detected_lang, words=[], silences=silences)
 
 
-class FasterWhisperSTTProvider:
-    """Local faster-whisper large-v3-turbo / small INT8 + Silero VAD provider (with FFmpeg silencedetect fallback)."""
-
-    def __init__(
+class TranscribeFn(Protocol):
+    async def __call__(
         self,
-        model_size: str = "large-v3-turbo",
-        fallback_model_size: str = "small",
-        compute_type: str = "int8_float16",
-        media_runner: MediaRunner | None = None,
-    ) -> None:
-        self._model_size = model_size
-        self._fallback_model_size = fallback_model_size
-        self._compute_type = compute_type
-        self._loaded_model_size: str | None = None
-        self._model: Any | None = None
-        self._runner = media_runner
+        media_path: str,
+        *,
+        language_hint: str = "auto",
+        tech_glossary: list[str] | None = None,
+        model_override: str | None = None,
+    ) -> STTResult: ...
+
+
+@dataclass
+class STTProviderHandle:
+    """Zero-method handle exposing closure-backed STT functions."""
+
+    transcribe: TranscribeFn
+    unload: Any
+    unloaded: bool = False
+
+
+def create_faster_whisper_stt_provider(
+    model_size: str = "large-v3-turbo",
+    fallback_model_size: str = "small",
+    compute_type: str = "int8_float16",
+    media_runner: MediaRunner | None = None,
+) -> STTProviderHandle:
+    """Create a local faster-whisper INT8 + Silero VAD provider (with FFmpeg silencedetect fallback)."""
+    loaded_model_size: str | None = None
+    model: Any | None = None
 
     def _run_whisper_sync(
-        self,
         media_path: str,
         *,
         language_hint: str,
         tech_glossary: list[str] | None,
         model_override: str | None = None,
     ) -> STTResult:
+        nonlocal loaded_model_size, model
         from faster_whisper import WhisperModel
 
-        target_size = model_override or self._model_size
-        if self._model is None or self._loaded_model_size != target_size:
-            self._model = None
-            for candidate_size in dict.fromkeys([target_size, self._fallback_model_size]):
+        target_size = model_override or model_size
+        if model is None or loaded_model_size != target_size:
+            model = None
+            for candidate_size in dict.fromkeys([target_size, fallback_model_size]):
                 try:
-                    self._model = WhisperModel(candidate_size, device="auto", compute_type=self._compute_type)
-                    self._loaded_model_size = candidate_size
+                    model = WhisperModel(candidate_size, device="auto", compute_type=compute_type)
+                    loaded_model_size = candidate_size
                     break
                 except Exception:  # noqa: BLE001
                     try:
-                        self._model = WhisperModel(candidate_size, device="cpu", compute_type="int8")
-                        self._loaded_model_size = candidate_size
+                        model = WhisperModel(candidate_size, device="cpu", compute_type="int8")
+                        loaded_model_size = candidate_size
                         break
                     except Exception:  # noqa: BLE001
                         continue
-            if self._model is None:
+            if model is None:
                 fallback_lang = normalize_language_code(language_hint) if language_hint != "auto" else "en"
                 return STTResult(language=fallback_lang, words=[], silences=[])
 
         prompt = build_initial_prompt(language_hint, tech_glossary)
         lang_arg = to_whisper_language(language_hint)
         try:
-            segments, info = self._model.transcribe(
+            segments, info = model.transcribe(
                 media_path,
                 language=lang_arg,
                 initial_prompt=prompt,
@@ -154,10 +167,9 @@ class FasterWhisperSTTProvider:
             )
             seg_list = list(segments)
         except Exception as exc:  # noqa: BLE001
-            # Fallback to CPU if CUDA runtime/cuDNN libraries failed mid-inference, or return empty if audio-less
             if "cublas" in str(exc).lower() or "cudnn" in str(exc).lower() or "cuda" in str(exc).lower():
-                self._model = WhisperModel(self._model_size, device="cpu", compute_type="int8")
-                segments, info = self._model.transcribe(
+                model = WhisperModel(model_size, device="cpu", compute_type="int8")
+                segments, info = model.transcribe(
                     media_path,
                     language=lang_arg,
                     initial_prompt=prompt,
@@ -197,7 +209,6 @@ class FasterWhisperSTTProvider:
         return STTResult(language=detected, words=words, silences=silences)
 
     async def transcribe(
-        self,
         media_path: str,
         *,
         language_hint: str = "auto",
@@ -207,16 +218,21 @@ class FasterWhisperSTTProvider:
         try:
             import faster_whisper  # noqa: F401
         except ImportError:
-            return await ffmpeg_silencedetect_fallback(media_path, self._runner, language_hint=language_hint)
+            return await ffmpeg_silencedetect_fallback(media_path, media_runner, language_hint=language_hint)
 
         return await asyncio.to_thread(
-            self._run_whisper_sync,
+            _run_whisper_sync,
             media_path,
             language_hint=language_hint,
             tech_glossary=tech_glossary,
             model_override=model_override,
         )
 
-    async def unload(self) -> None:
-        self._model = None
-        self._loaded_model_size = None
+    async def unload() -> None:
+        nonlocal loaded_model_size, model
+        model = None
+        loaded_model_size = None
+        handle.unloaded = True
+
+    handle = STTProviderHandle(transcribe=transcribe, unload=unload)
+    return handle

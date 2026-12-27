@@ -23,21 +23,21 @@ from app.core.db import check_db_integrity, create_db_engine, ensure_secure_dirs
 from app.core.languages import SUPPORTED_LANGUAGE_CODES
 from app.core.logging import configure_logging
 from app.core.middleware import (
-    LanDeviceAuthMiddleware,
-    PrivateNetworkAccessMiddleware,
-    RequestIDMiddleware,
-    StrictOriginMiddleware,
+    create_lan_device_auth_middleware,
+    create_pna_middleware,
+    create_request_id_middleware,
+    create_strict_origin_middleware,
 )
 from app.core.resilience import ProviderError
-from app.ingest.proxy import ScratchCacheManager
-from app.ingest.runner import MediaRunner, SubprocessFFmpegRunner
-from app.jobs.queue import DurableJobQueue, JobEventBus
-from app.jobs.vram import RTX3070VRAMStageManager
-from app.llm.ollama import LLMProvider, OllamaDirectorProvider
+from app.ingest.proxy import create_scratch_cache
+from app.ingest.runner import MediaRunner, create_subprocess_ffmpeg_runner
+from app.jobs.queue import create_durable_job_queue, create_job_event_bus
+from app.jobs.vram import create_vram_stage_manager
+from app.llm.ollama import LLMProvider, create_ollama_director_provider
 from app.models.dto import ArchetypeLiteral, HealthResponse, ReadyResponse
-from app.stt.provider import FasterWhisperSTTProvider, STTProvider
-from app.tts.providers import TTSRouter
-from app.vision.analyzer import OpenCVVisionAnalyzer, VisionAnalyzer
+from app.stt.provider import STTProvider, create_faster_whisper_stt_provider
+from app.tts.providers import create_tts_router
+from app.vision.analyzer import VisionAnalyzer, create_opencv_vision_analyzer
 
 
 def _probe_gpu() -> dict[str, Any]:
@@ -87,26 +87,26 @@ def create_app(
     engine = create_db_engine(cfg)
     init_db(engine)
 
-    active_runner: MediaRunner = media_runner or SubprocessFFmpegRunner(
+    active_runner: Any = media_runner or create_subprocess_ffmpeg_runner(
         ffmpeg_bin=cfg.ffmpeg_bin, ffprobe_bin=cfg.ffprobe_bin
     )
-    active_stt: STTProvider = stt_provider or FasterWhisperSTTProvider(
+    active_stt: STTProvider = stt_provider or create_faster_whisper_stt_provider(
         model_size=cfg.whisper_model,
         fallback_model_size=cfg.whisper_fallback_model,
         media_runner=active_runner,
     )
-    active_vision: VisionAnalyzer = vision_analyzer or OpenCVVisionAnalyzer(
+    active_vision: VisionAnalyzer = vision_analyzer or create_opencv_vision_analyzer(
         media_runner=active_runner,
         models_dir=cfg.models_dir,
     )
-    active_llm: LLMProvider = llm_provider or OllamaDirectorProvider(cfg, client=http_client)
-    active_tts: Any = tts_router or TTSRouter(cfg)
+    active_llm: LLMProvider = llm_provider or create_ollama_director_provider(cfg, client=http_client)
+    active_tts: Any = tts_router or create_tts_router(cfg)
 
-    vram_manager = RTX3070VRAMStageManager(max_vram_gb=cfg.max_vram_gb)
-    job_bus = JobEventBus()
-    job_queue = DurableJobQueue(engine, job_bus)
+    vram_manager = create_vram_stage_manager(max_vram_gb=cfg.max_vram_gb)
+    job_bus = create_job_event_bus()
+    job_queue = create_durable_job_queue(engine, job_bus)
     job_queue.recover_interrupted_jobs()
-    scratch_cache = ScratchCacheManager(cfg.scratch_dir, max_gb=cfg.scratch_max_gb)
+    scratch_cache = create_scratch_cache(cfg.scratch_dir, max_gb=cfg.scratch_max_gb)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -150,10 +150,11 @@ def create_app(
 
     # Middleware order (outermost added last):
     # RequestID -> StrictOrigin -> PrivateNetworkAccess -> CORS -> LanDeviceAuth -> routes
-    application.add_middleware(
-        LanDeviceAuthMiddleware,
-        lan_mode=cfg.lan_mode,
-        get_secret=lambda: cfg.lan_hmac_secret,
+    application.middleware("http")(
+        create_lan_device_auth_middleware(
+            lan_mode=cfg.lan_mode,
+            get_secret=lambda: cfg.lan_hmac_secret,
+        )
     )
     application.add_middleware(
         CORSMiddleware,
@@ -165,17 +166,19 @@ def create_app(
         allow_headers=["Content-Type", "X-Request-ID", "X-VideOn-Device", "Range"],
         expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "X-Request-ID"],
     )
-    application.add_middleware(
-        PrivateNetworkAccessMiddleware,
-        allowed_origins=cfg.cors_origins,
-        allowed_origin_regex=cfg.cors_origin_regex or None,
+    application.middleware("http")(
+        create_pna_middleware(
+            allowed_origins=cfg.cors_origins,
+            allowed_origin_regex=cfg.cors_origin_regex or None,
+        )
     )
-    application.add_middleware(
-        StrictOriginMiddleware,
-        allowed_origins=cfg.cors_origins,
-        allowed_origin_regex=cfg.cors_origin_regex or None,
+    application.middleware("http")(
+        create_strict_origin_middleware(
+            allowed_origins=cfg.cors_origins,
+            allowed_origin_regex=cfg.cors_origin_regex or None,
+        )
     )
-    application.add_middleware(RequestIDMiddleware)
+    application.middleware("http")(create_request_id_middleware())
 
     @application.get("/health", response_model=HealthResponse, tags=["system"])
     async def health() -> HealthResponse:

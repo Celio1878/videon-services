@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import pytest
@@ -10,10 +9,10 @@ from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.core.security import escape_ffmpeg_filter_path, sanitize_ffmpeg_command
-from app.ingest.runner import FFmpegCapabilities, SubprocessFFmpegRunner
-from app.llm.ollama import OllamaDirectorProvider, parse_director_plan_json
+from app.ingest.runner import FFmpegCapabilities, create_subprocess_ffmpeg_runner
+from app.llm.ollama import create_ollama_director_provider, parse_director_plan_json
 from app.recipes.director import subtract_cut_intervals
-from app.render.compiler import ClipSegmentSpec, FFmpegFiltergraphBuilder, RenderSpec
+from app.render.compiler import ClipSegmentSpec, RenderSpec, build_master_command
 
 SERVICE_ROOT = Path(__file__).resolve().parent.parent
 
@@ -35,7 +34,7 @@ def test_portrait_blurred_pillarbox_shorts_trim_and_audioless_compiler(tmp_path:
     caps = FFmpegCapabilities(True, True, False, False, True, has_ass_filter=True)
 
     # Portrait 1080x1920 -> 1440p60 blurred pillarbox
-    portrait_cmd = FFmpegFiltergraphBuilder.build_master_command(
+    portrait_cmd = build_master_command(
         RenderSpec(
             input_path=tmp_path / "in.mov",
             output_path=tmp_path / "out_1440.mp4",
@@ -53,7 +52,7 @@ def test_portrait_blurred_pillarbox_shorts_trim_and_audioless_compiler(tmp_path:
     assert "-af" not in portrait_cmd
 
     # 9:16 Short with trim & split-screen
-    short_cmd = FFmpegFiltergraphBuilder.build_master_command(
+    short_cmd = build_master_command(
         RenderSpec(
             input_path=tmp_path / "game.mp4",
             output_path=tmp_path / "short_1.mp4",
@@ -70,7 +69,7 @@ def test_portrait_blurred_pillarbox_shorts_trim_and_audioless_compiler(tmp_path:
     assert "vstack=inputs=2" in " ".join(short_cmd)
 
     # Multi-clip EDL concat sanitization
-    edl_cmd = FFmpegFiltergraphBuilder.build_master_command(
+    edl_cmd = build_master_command(
         RenderSpec(
             input_path=tmp_path / "src.mp4",
             output_path=tmp_path / "edl.mp4",
@@ -99,7 +98,7 @@ def test_subtract_cut_intervals_and_ollama_json_parsing() -> None:
     assert plan.shorts[0].end_ms == 5000
     assert plan.shorts[0].hook_score == 1.0
 
-    provider = OllamaDirectorProvider(Settings(_env_file=None))
+    provider = create_ollama_director_provider(Settings(_env_file=None))
     assert provider.select_model("talking-head", ["llama3.1:latest", "qwen3.5:9b"]) == "qwen3.5:9b"
 
 
@@ -139,9 +138,9 @@ def test_browse_assets_waveform_and_exports_endpoints(client: TestClient, tmp_se
 @pytest.mark.media
 @pytest.mark.asyncio
 async def test_live_ffmpeg_portrait_blurred_pillarbox_1440p60(tmp_path: Path) -> None:
-    runner = SubprocessFFmpegRunner()
+    runner = create_subprocess_ffmpeg_runner()
     caps = runner.capabilities()
-    if not (caps.ffmpeg_available and caps.ffprobe_available and shutil.which(runner._ffmpeg)):
+    if not (caps.ffmpeg_available and caps.ffprobe_available):
         pytest.skip("ffmpeg/ffprobe not installed")
 
     src_portrait = tmp_path / "portrait_src.mp4"
@@ -165,7 +164,7 @@ async def test_live_ffmpeg_portrait_blurred_pillarbox_1440p60(tmp_path: Path) ->
             str(src_portrait),
         ]
     )
-    cmd = FFmpegFiltergraphBuilder.build_master_command(
+    cmd = build_master_command(
         RenderSpec(
             input_path=src_portrait,
             output_path=out_master,

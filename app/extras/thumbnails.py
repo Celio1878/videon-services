@@ -19,7 +19,7 @@ from app.core.languages import contains_cjk, is_cjk_language, normalize_language
 from app.extras.enhancers import extract_video_frame_for_thumbnail
 from app.graphics.typography import load_multilingual_font, wrap_text_multilingual
 from app.ingest.runner import MediaRunner
-from app.jobs.vram import RTX3070VRAMStageManager
+from app.jobs.vram import VRAMStageHandle
 from app.llm.ollama import LLMProvider
 
 ThumbnailBackendId = Literal["auto", "video_frame", "sana_sprint", "flux_schnell_nf4"]
@@ -1382,7 +1382,7 @@ def _run_diffusers_thumbnail_sync(
 
 async def regenerate_project_thumbnail(
     *,
-    vram: RTX3070VRAMStageManager,
+    vram: VRAMStageHandle,
     llm_provider: LLMProvider,
     settings: Settings,
     archetype: str,

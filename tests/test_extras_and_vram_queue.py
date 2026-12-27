@@ -17,13 +17,13 @@ from app.extras.enhancers import (
     run_webcam_matting_stage,
     synthesize_adr_voiceover_stage,
 )
-from app.jobs.queue import DurableJobQueue, JobEventBus
-from app.jobs.vram import RTX3070VRAMStageManager
+from app.jobs.queue import create_durable_job_queue, create_job_event_bus
+from app.jobs.vram import create_vram_stage_manager
 
 
 @pytest.mark.asyncio
 async def test_vram_stage_manager_serializes_and_enforces_budget() -> None:
-    vram = RTX3070VRAMStageManager(max_vram_gb=6.8)
+    vram = create_vram_stage_manager(max_vram_gb=6.8)
     with pytest.raises(MemoryError):
         async with vram.stage("too_big", estimated_vram_gb=7.5):
             pass
@@ -54,21 +54,21 @@ async def test_phase5_extras_and_codescreen_sr_bypass(tmp_path: Path) -> None:
     gm_1080 = plan_upscale_strategy(archetype="gaming", requested_upscaler="real_esrgan", target_preset="1080p60")
     assert gm_1080.backend == "lanczos_cas" and gm_1080.bypass_reason is not None
 
-    vram = RTX3070VRAMStageManager(max_vram_gb=6.8)
+    vram = create_vram_stage_manager(max_vram_gb=6.8)
     assert await run_frame_interpolation_stage(vram, source_fps=30.0, enabled=True) == 60
     assert await run_webcam_matting_stage(vram, mode="cutout") == "cutout"
 
     thumb = generate_thumbnail_png(out_path=tmp_path / "thumb.png", title="VideOn 1440p60", archetype="gaming")
     assert thumb.exists() and thumb.stat().st_size > 500
 
-    from tests.fakes import FakeTTSRouter
+    from tests.fakes import create_fake_tts_router
 
     adr = await synthesize_adr_voiceover_stage(
         vram,
         language="en",
         text="Welcome to VideOn",
         out_wav_path=tmp_path / "adr.wav",
-        tts_router=FakeTTSRouter(),
+        tts_router=create_fake_tts_router(),
     )
     assert adr is not None and adr.exists()
 
@@ -85,7 +85,7 @@ def test_durable_job_queue_crash_recovery_and_ws(client: TestClient, tmp_setting
         s.add(Project(id="proj-1", name="CrashTest", archetype="code-screen"))
         s.commit()
 
-    q = DurableJobQueue(engine, JobEventBus())
+    q = create_durable_job_queue(engine, create_job_event_bus())
     job = q.create_job("proj-1", "direct")
     # Simulate crash while running
     with Session(engine) as s:
@@ -117,7 +117,7 @@ async def test_job_queue_start_stage_and_cancellation(tmp_settings: Settings) ->
         s.add(Project(id="proj-cancel", name="CancelTest", archetype="gym-workout"))
         s.commit()
 
-    q = DurableJobQueue(engine, JobEventBus())
+    q = create_durable_job_queue(engine, create_job_event_bus())
     job = q.create_job("proj-cancel", "direct")
 
     async def _runner() -> dict[str, object]:

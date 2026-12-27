@@ -13,7 +13,7 @@ import numpy as np
 from app.audio.mastering import build_atempo_filter
 from app.graphics.renderer import resolve_cue_text
 from app.ingest.runner import MediaRunner
-from app.jobs.vram import RTX3070VRAMStageManager
+from app.jobs.vram import VRAMStageHandle
 from app.models.schema import CaptionCue
 
 
@@ -88,7 +88,7 @@ async def _fit_cue_tempo(
 
 async def synthesize_synced_dub_track(
     *,
-    vram: RTX3070VRAMStageManager,
+    vram: VRAMStageHandle,
     tts_router: Any,
     runner: MediaRunner | None,
     cues: list[CaptionCue],

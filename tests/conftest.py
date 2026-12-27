@@ -9,8 +9,17 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
+from app.ingest.runner import MediaRunnerHandle
+from app.llm.ollama import LLMProviderHandle
 from app.main import create_app
-from tests.fakes import FakeLLMProvider, FakeMediaRunner, FakeSTTProvider, FakeVisionAnalyzer
+from app.stt.provider import STTProviderHandle
+from app.vision.analyzer import VisionAnalyzerHandle
+from tests.fakes import (
+    create_fake_llm_provider,
+    create_fake_media_runner,
+    create_fake_stt_provider,
+    create_fake_vision_analyzer,
+)
 
 
 @pytest.fixture()
@@ -29,14 +38,19 @@ def tmp_settings(tmp_path: Path) -> Settings:
 
 
 @pytest.fixture()
-def fake_providers() -> tuple[FakeMediaRunner, FakeSTTProvider, FakeVisionAnalyzer, FakeLLMProvider]:
-    return FakeMediaRunner(), FakeSTTProvider(), FakeVisionAnalyzer(), FakeLLMProvider()
+def fake_providers() -> tuple[MediaRunnerHandle, STTProviderHandle, VisionAnalyzerHandle, LLMProviderHandle]:
+    return (
+        create_fake_media_runner(),
+        create_fake_stt_provider(),
+        create_fake_vision_analyzer(),
+        create_fake_llm_provider(),
+    )
 
 
 @pytest.fixture()
 def client(
     tmp_settings: Settings,
-    fake_providers: tuple[FakeMediaRunner, FakeSTTProvider, FakeVisionAnalyzer, FakeLLMProvider],
+    fake_providers: tuple[MediaRunnerHandle, STTProviderHandle, VisionAnalyzerHandle, LLMProviderHandle],
 ) -> Iterator[TestClient]:
     runner, stt, vision, llm = fake_providers
     app = create_app(

@@ -8,6 +8,8 @@ import importlib.util
 import io
 import json
 import wave
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -41,6 +43,17 @@ def raw_pcm16_to_wav_bytes(pcm16_bytes: bytes, *, source_rate: int, target_rate:
     return pcm_float_to_wav_bytes(np.interp(x_new, x_old, arr).astype(np.float32), sample_rate=target_rate)
 
 
+class SynthesizeFn(Protocol):
+    async def __call__(
+        self,
+        text: str,
+        *,
+        language: str,
+        voice: str | None = None,
+        speed: float = 1.0,
+    ) -> bytes: ...
+
+
 class TTSProviderProtocol(Protocol):
     async def synthesize(
         self,
@@ -54,46 +67,109 @@ class TTSProviderProtocol(Protocol):
     async def unload(self) -> None: ...
 
 
-class KokoroDubProvider:
-    """Apache-2.0 Kokoro-82M neural TTS provider covering EN/PT-BR/ES/ZH/FR/IT/JA."""
+@dataclass(frozen=True)
+class KokoroDubHandle:
+    """Zero-method handle for Apache-2.0 Kokoro-82M neural TTS."""
 
-    def __init__(self, settings: Settings) -> None:
-        self._cfg = settings
-        self._pipelines: dict[str, Any] = {}
-        self._shared_model: Any | None = None
+    synthesize: SynthesizeFn
+    unload: Callable[[], Awaitable[None]]
 
-    @staticmethod
-    def is_installed() -> bool:
-        return importlib.util.find_spec("kokoro") is not None and importlib.util.find_spec("torch") is not None
 
-    @staticmethod
-    def supports_language(language: str) -> bool:
-        return get_language_spec(language).kokoro_lang_code is not None
+@dataclass(frozen=True)
+class PiperDubHandle:
+    """Zero-method handle for MIT standalone Piper binary CPU TTS."""
 
-    def _get_pipeline(self, lang_code: str) -> Any:
-        if lang_code not in self._pipelines:
+    binary_path: Path
+    is_binary_ready: Callable[[], bool]
+    resolve_voice_model: Callable[[str], Path | None]
+    is_language_ready: Callable[[str], bool]
+    synthesize: SynthesizeFn
+    unload: Callable[[], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class TTSRouterHandle:
+    """Zero-method handle routing dubbing requests to Kokoro-82M or MIT Piper."""
+
+    kokoro: KokoroDubHandle
+    piper: PiperDubHandle
+    readiness: Callable[[], dict[str, str]]
+    resolve_engine: Callable[[str], str]
+    synthesize: SynthesizeFn
+    unload: Callable[[], Awaitable[None]]
+    calls: list[tuple[str, str]] = None  # type: ignore[assignment]
+
+
+def is_kokoro_installed() -> bool:
+    return importlib.util.find_spec("kokoro") is not None and importlib.util.find_spec("torch") is not None
+
+
+def kokoro_supports_language(language: str) -> bool:
+    return get_language_spec(language).kokoro_lang_code is not None
+
+
+def resolve_piper_binary_path(settings: Settings) -> Path:
+    return (settings.data_dir / "bin" / "piper" / "piper").resolve()
+
+
+def is_piper_binary_ready(settings: Settings) -> bool:
+    return resolve_piper_binary_path(settings).is_file()
+
+
+def resolve_piper_voice_model(settings: Settings, language: str) -> Path | None:
+    spec = get_language_spec(language)
+    if not spec.piper_voice_relpath:
+        return None
+    snapshots_root = (settings.hf_home / "hub" / "models--rhasspy--piper-voices" / "snapshots").resolve()
+    if snapshots_root.is_dir():
+        for snap in sorted(snapshots_root.iterdir(), reverse=True):
+            candidate = snap / spec.piper_voice_relpath
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _piper_voice_sample_rate(onnx_path: Path) -> int:
+    config_path = Path(f"{onnx_path}.json")
+    if config_path.is_file():
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        rate = data.get("audio", {}).get("sample_rate")
+        if isinstance(rate, int) and rate > 0:
+            return rate
+    return 22050
+
+
+def create_kokoro_dub_provider(settings: Settings) -> KokoroDubHandle:
+    """Create an Apache-2.0 Kokoro-82M neural TTS handle covering EN/PT-BR/ES/ZH/FR/IT."""
+    _ = settings
+    pipelines: dict[str, Any] = {}
+    shared_model: Any | None = None
+
+    def _get_pipeline(lang_code: str) -> Any:
+        nonlocal shared_model
+        if lang_code not in pipelines:
             import torch
             from kokoro import KPipeline
 
             device = "cuda" if torch.cuda.is_available() else "cpu"
-            model_arg = self._shared_model if self._shared_model is not None else True
+            model_arg = shared_model if shared_model is not None else True
             pipeline = KPipeline(
                 lang_code=lang_code,
                 repo_id="hexgrad/Kokoro-82M",
                 model=model_arg,
                 device=device,
             )
-            if self._shared_model is None:
-                self._shared_model = pipeline.model
-            self._pipelines[lang_code] = pipeline
-        return self._pipelines[lang_code]
+            if shared_model is None:
+                shared_model = pipeline.model
+            pipelines[lang_code] = pipeline
+        return pipelines[lang_code]
 
-    def _synthesize_sync(self, text: str, language: str, voice: str | None, speed: float) -> bytes:
+    def _synthesize_sync(text: str, language: str, voice: str | None, speed: float) -> bytes:
         spec = get_language_spec(language)
         if not spec.kokoro_lang_code or not spec.kokoro_default_voice:
             raise RuntimeError(f"Kokoro-82M does not support language '{spec.code}'.")
         chosen_voice = voice or spec.kokoro_default_voice
-        pipeline = self._get_pipeline(spec.kokoro_lang_code)
+        pipeline = _get_pipeline(spec.kokoro_lang_code)
         segments: list[np.ndarray[Any, Any]] = []
         for _, _, audio in pipeline(text, voice=chosen_voice, speed=speed):
             if audio is None:
@@ -105,18 +181,18 @@ class KokoroDubProvider:
         return pcm_float_to_wav_bytes(np.concatenate(segments, axis=0), sample_rate=24000)
 
     async def synthesize(
-        self,
         text: str,
         *,
         language: str,
         voice: str | None = None,
         speed: float = 1.0,
     ) -> bytes:
-        return await asyncio.to_thread(self._synthesize_sync, text, language, voice, speed)
+        return await asyncio.to_thread(_synthesize_sync, text, language, voice, speed)
 
-    async def unload(self) -> None:
-        self._pipelines.clear()
-        self._shared_model = None
+    async def unload() -> None:
+        nonlocal shared_model
+        pipelines.clear()
+        shared_model = None
         gc.collect()
         if importlib.util.find_spec("torch") is not None:
             try:
@@ -127,47 +203,23 @@ class KokoroDubProvider:
             except Exception:  # noqa: BLE001
                 pass
 
+    return KokoroDubHandle(synthesize=synthesize, unload=unload)
 
-class PiperDubProvider:
-    """MIT standalone Piper binary CPU TTS provider (German primary + 0-VRAM fallback for EN/PT/ES/ZH/FR/IT)."""
 
-    def __init__(self, settings: Settings) -> None:
-        self._cfg = settings
+def create_piper_dub_provider(settings: Settings) -> PiperDubHandle:
+    """Create a MIT standalone Piper binary CPU TTS handle."""
+    bin_path = resolve_piper_binary_path(settings)
 
-    @property
-    def binary_path(self) -> Path:
-        return (self._cfg.data_dir / "bin" / "piper" / "piper").resolve()
+    def is_bin_ready() -> bool:
+        return bin_path.is_file()
 
-    def is_binary_ready(self) -> bool:
-        return self.binary_path.is_file()
+    def resolve_voice(language: str) -> Path | None:
+        return resolve_piper_voice_model(settings, language)
 
-    def resolve_voice_model(self, language: str) -> Path | None:
-        spec = get_language_spec(language)
-        if not spec.piper_voice_relpath:
-            return None
-        snapshots_root = (self._cfg.hf_home / "hub" / "models--rhasspy--piper-voices" / "snapshots").resolve()
-        if snapshots_root.is_dir():
-            for snap in sorted(snapshots_root.iterdir(), reverse=True):
-                candidate = snap / spec.piper_voice_relpath
-                if candidate.is_file():
-                    return candidate
-        return None
-
-    def is_language_ready(self, language: str) -> bool:
-        return self.is_binary_ready() and self.resolve_voice_model(language) is not None
-
-    @staticmethod
-    def _voice_sample_rate(onnx_path: Path) -> int:
-        config_path = Path(f"{onnx_path}.json")
-        if config_path.is_file():
-            data = json.loads(config_path.read_text(encoding="utf-8"))
-            rate = data.get("audio", {}).get("sample_rate")
-            if isinstance(rate, int) and rate > 0:
-                return rate
-        return 22050
+    def is_lang_ready(language: str) -> bool:
+        return is_bin_ready() and resolve_voice(language) is not None
 
     async def synthesize(
-        self,
         text: str,
         *,
         language: str,
@@ -175,21 +227,21 @@ class PiperDubProvider:
         speed: float = 1.0,
     ) -> bytes:
         _ = voice
-        if not self.is_binary_ready():
+        if not is_bin_ready():
             raise RuntimeError(
-                f"MIT Piper binary not found at {self.binary_path}. "
+                f"MIT Piper binary not found at {bin_path}. "
                 f"Run `uv run videon models --download --lang {normalize_language_code(language)}`."
             )
-        onnx_path = self.resolve_voice_model(language)
+        onnx_path = resolve_voice(language)
         if onnx_path is None:
             raise RuntimeError(
-                f"Piper voice for '{normalize_language_code(language)}' not found in {self._cfg.hf_home}. "
+                f"Piper voice for '{normalize_language_code(language)}' not found in {settings.hf_home}. "
                 f"Run `uv run videon models --download --lang {normalize_language_code(language)}`."
             )
-        source_rate = self._voice_sample_rate(onnx_path)
+        source_rate = _piper_voice_sample_rate(onnx_path)
         length_scale = max(0.5, min(2.0, 1.0 / max(0.5, speed)))
         proc = await asyncio.create_subprocess_exec(
-            str(self.binary_path),
+            str(bin_path),
             "--model",
             str(onnx_path),
             "--length_scale",
@@ -204,14 +256,23 @@ class PiperDubProvider:
             raise RuntimeError(f"piper exited {proc.returncode}: {stderr.decode('utf-8', errors='replace')[:200]}")
         return raw_pcm16_to_wav_bytes(stdout, source_rate=source_rate, target_rate=24000)
 
-    async def unload(self) -> None:
+    async def unload() -> None:
         return None
+
+    return PiperDubHandle(
+        binary_path=bin_path,
+        is_binary_ready=is_bin_ready,
+        resolve_voice_model=resolve_voice,
+        is_language_ready=is_lang_ready,
+        synthesize=synthesize,
+        unload=unload,
+    )
 
 
 def probe_tts_language_readiness(settings: Settings) -> dict[str, str]:
     """Return `{lang_code: 'kokoro' | 'piper' | 'missing'}` without downloading anything."""
-    kokoro_ok = KokoroDubProvider.is_installed()
-    piper = PiperDubProvider(settings)
+    kokoro_ok = is_kokoro_installed()
+    piper = create_piper_dub_provider(settings)
     result: dict[str, str] = {}
     for code in SUPPORTED_LANGUAGE_CODES:
         spec = get_language_spec(code)
@@ -226,20 +287,17 @@ def probe_tts_language_readiness(settings: Settings) -> dict[str, str]:
     return result
 
 
-class TTSRouter:
-    """Routes dubbing requests to Kokoro-82M or MIT Piper and fails fast with actionable instructions."""
+def create_tts_router(settings: Settings) -> TTSRouterHandle:
+    """Create a TTS router handle dispatching to Kokoro-82M or MIT Piper."""
+    kokoro = create_kokoro_dub_provider(settings)
+    piper = create_piper_dub_provider(settings)
 
-    def __init__(self, settings: Settings) -> None:
-        self._cfg = settings
-        self.kokoro = KokoroDubProvider(settings)
-        self.piper = PiperDubProvider(settings)
+    def readiness() -> dict[str, str]:
+        return probe_tts_language_readiness(settings)
 
-    def readiness(self) -> dict[str, str]:
-        return probe_tts_language_readiness(self._cfg)
-
-    def resolve_engine(self, language: str) -> str:
+    def resolve_engine(language: str) -> str:
         norm = normalize_language_code(language)
-        status = self.readiness().get(norm, "missing")
+        status = readiness().get(norm, "missing")
         if status == "missing":
             if norm == "de":
                 raise RuntimeError(
@@ -253,18 +311,27 @@ class TTSRouter:
         return status
 
     async def synthesize(
-        self,
         text: str,
         *,
         language: str,
         voice: str | None = None,
         speed: float = 1.0,
     ) -> bytes:
-        engine = self.resolve_engine(language)
+        engine = resolve_engine(language)
         if engine == "kokoro":
-            return await self.kokoro.synthesize(text, language=language, voice=voice, speed=speed)
-        return await self.piper.synthesize(text, language=language, voice=voice, speed=speed)
+            return await kokoro.synthesize(text, language=language, voice=voice, speed=speed)
+        return await piper.synthesize(text, language=language, voice=voice, speed=speed)
 
-    async def unload(self) -> None:
-        await self.kokoro.unload()
-        await self.piper.unload()
+    async def unload() -> None:
+        await kokoro.unload()
+        await piper.unload()
+
+    return TTSRouterHandle(
+        kokoro=kokoro,
+        piper=piper,
+        readiness=readiness,
+        resolve_engine=resolve_engine,
+        synthesize=synthesize,
+        unload=unload,
+        calls=[],
+    )

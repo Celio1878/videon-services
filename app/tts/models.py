@@ -12,7 +12,7 @@ import httpx
 
 from app.core.config import Settings
 from app.core.languages import SUPPORTED_LANGUAGE_CODES, get_language_spec, normalize_language_code
-from app.tts.providers import KokoroDubProvider, PiperDubProvider, probe_tts_language_readiness
+from app.tts.providers import create_piper_dub_provider, is_kokoro_installed, probe_tts_language_readiness
 
 # Archived MIT standalone Piper binary (NOT piper-tts>=1.3 which is GPL-3.0).
 PIPER_BINARY_TAG = "2023.11.14-2"
@@ -65,11 +65,11 @@ def download_piper_binary(target_dir: Path) -> Path:
 
 def check_models_status(settings: Settings) -> dict[str, Any]:
     """Return isolated local AI & TTS readiness inside videon/services/data/."""
-    piper = PiperDubProvider(settings)
+    piper = create_piper_dub_provider(settings)
     return {
         "data_dir": str(settings.data_dir),
         "hf_home": str(settings.hf_home),
-        "kokoro_installed": KokoroDubProvider.is_installed(),
+        "kokoro_installed": is_kokoro_installed(),
         "piper_binary_ready": piper.is_binary_ready(),
         "piper_binary_path": str(piper.binary_path),
         "tts_languages": probe_tts_language_readiness(settings),
@@ -106,7 +106,7 @@ def download_piper_models(settings: Settings, languages: list[str] | None = None
         )
         downloaded_voices = allow_patterns
 
-    piper = PiperDubProvider(settings)
+    piper = create_piper_dub_provider(settings)
     missing_after = [
         code
         for code in unique_requested

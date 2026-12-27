@@ -18,8 +18,14 @@ from app.audio.mastering import (
 )
 from app.core.config import Settings
 from app.ingest.runner import FFmpegCapabilities
-from app.llm.ollama import OllamaDirectorProvider
-from app.render.compiler import ClipSegmentSpec, FFmpegFiltergraphBuilder, RenderSpec
+from app.llm.ollama import create_ollama_director_provider
+from app.render.compiler import (
+    ClipSegmentSpec,
+    RenderSpec,
+    build_clip_segment_command,
+    build_concat_finalize_command,
+    build_vidstab_detect_command,
+)
 
 
 def test_toggle_cut_and_word_restore_genuinely_rebuild_clips(client: TestClient, tmp_settings: Settings) -> None:
@@ -204,14 +210,14 @@ def test_audio_denoise_speed_xfade_vidstab_and_hevc_filters(tmp_path: Path) -> N
         vidstab_trf_path=tmp_path / "transforms.trf",
     )
     clip = ClipSegmentSpec(0, 4000, speed=1.5, transition_type="fadeblack", crossfade_ms=350)
-    seg_cmd = FFmpegFiltergraphBuilder.build_clip_segment_command(clip, spec, tmp_path / "s0.mp4", caps)
+    seg_cmd = build_clip_segment_command(clip, spec, tmp_path / "s0.mp4", caps)
     joined_seg = " ".join(seg_cmd)
     assert "setpts=PTS/1.500" in joined_seg
     assert "atempo=1.500" in joined_seg
     assert "afade=" in joined_seg
     assert "libx265" in joined_seg
 
-    concat_cmd = FFmpegFiltergraphBuilder.build_concat_finalize_command(
+    concat_cmd = build_concat_finalize_command(
         tmp_path / "concat.txt",
         spec,
         caps,
@@ -227,7 +233,7 @@ def test_audio_denoise_speed_xfade_vidstab_and_hevc_filters(tmp_path: Path) -> N
     assert "vidstabtransform=" in joined_c
     assert "fade=t=in:st=0:d=0.50" in joined_c
 
-    det_cmd = FFmpegFiltergraphBuilder.build_vidstab_detect_command(tmp_path / "in.mov", tmp_path / "transforms.trf")
+    det_cmd = build_vidstab_detect_command(tmp_path / "in.mov", tmp_path / "transforms.trf")
     assert "vidstabdetect=" in " ".join(det_cmd)
 
 
@@ -253,7 +259,7 @@ async def test_ollama_multimodal_vision_attaches_images_only_when_supported(tmp_
     Image.new("RGB", (64, 64), (240, 120, 40)).save(img_path, format="JPEG")
     transport = httpx.MockTransport(_handler)
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:11434") as http_client:
-        provider = OllamaDirectorProvider(Settings(_env_file=None), client=http_client)
+        provider = create_ollama_director_provider(Settings(_env_file=None), client=http_client)
         assert await provider.model_supports_vision("qwen3.5:9b") is True
         plan = await provider.plan_edit(
             archetype="gym-workout",

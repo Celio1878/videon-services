@@ -22,21 +22,17 @@ from app.extras.thumbnails import (
     save_thumbnail_image,
     score_frame_image,
 )
-from app.ingest.runner import FFmpegCapabilities, MediaRunResult
+from app.ingest.runner import FFmpegCapabilities
 from app.ingest.scanner import _extract_rotation_deg, _is_hdr_stream, _is_vfr_stream, scan_media_assets
 from app.models.schema import Project, RenderJob
-from app.render.compiler import ClipSegmentSpec, FFmpegFiltergraphBuilder, RenderSpec
+from app.render.compiler import ClipSegmentSpec, RenderSpec, build_clip_segment_command, build_concat_finalize_command
 from app.vision.analyzer import detect_active_sets_from_energy
+from tests.fakes import create_fake_media_runner
 
 
-class _MovProbeRunner:
-    def __init__(self) -> None:
-        self.commands: list[list[str]] = []
-
-    def capabilities(self) -> FFmpegCapabilities:
-        return FFmpegCapabilities(True, True, False, False, True, has_ass_filter=True, has_hdr_tonemap=True)
-
-    async def probe(self, path: str) -> dict[str, Any]:
+def _create_mov_probe_runner() -> Any:
+    async def _probe(path: str) -> dict[str, Any]:
+        _ = path
         return {
             "format": {"duration": "120.5"},
             "streams": [
@@ -77,15 +73,10 @@ class _MovProbeRunner:
             ],
         }
 
-    async def run_ffmpeg(
-        self,
-        args: list[str],
-        timeout_sec: float = 1800.0,
-        on_process_start: Any = None,
-        on_process_end: Any = None,
-    ) -> MediaRunResult:
-        self.commands.append(args)
-        return MediaRunResult(returncode=0, stdout="", stderr="ok")
+    return create_fake_media_runner(
+        probe_fn=_probe,
+        caps_override=FFmpegCapabilities(True, True, False, False, True, has_ass_filter=True, has_hdr_tonemap=True),
+    )
 
 
 def test_mov_rotation_hdr_vfr_helpers() -> None:
@@ -108,7 +99,7 @@ async def test_scan_mov_persists_quicktime_metadata_and_skips_attached_pic(
 ) -> None:
     mov = tmp_settings.media_roots[0] / "IMG_0404.MOV"
     mov.write_bytes(b"mov-placeholder")
-    runner = _MovProbeRunner()
+    runner = _create_mov_probe_runner()
 
     proj = client.post("/api/projects", json={"name": "MovGym", "archetype": "gym-workout"}).json()
     with Session(client.app.state.engine) as session:  # type: ignore[attr-defined]
@@ -161,14 +152,14 @@ def test_segmented_clip_seek_hdr_and_concat_commands(tmp_path: Path) -> None:
         has_audio=True,
         is_hdr=True,
     )
-    seg_cmd = FFmpegFiltergraphBuilder.build_clip_segment_command(clip, spec, tmp_path / "seg_0000.mp4", caps)
+    seg_cmd = build_clip_segment_command(clip, spec, tmp_path / "seg_0000.mp4", caps)
     assert seg_cmd[0] == "-ss" and seg_cmd[1] == "60.000"
     assert "-to" in seg_cmd and "90.000" in seg_cmd
     assert "-dn" in seg_cmd and "-sn" in seg_cmd
     assert "tonemap=hable" in " ".join(seg_cmd)
     assert "rotate=0" in " ".join(seg_cmd)
 
-    concat_cmd = FFmpegFiltergraphBuilder.build_concat_finalize_command(
+    concat_cmd = build_concat_finalize_command(
         tmp_path / "concat.txt",
         spec,
         caps,
@@ -343,7 +334,7 @@ def test_thumbnail_auto_defaults_fast_pack_reuses_ai_and_job_finalizes(
     from PIL import Image
 
     from app.extras import thumbnails as thumb_mod
-    from app.jobs.vram import RTX3070VRAMStageManager
+    from app.jobs.vram import clear_torch_cache
 
     # 1. Cache detection accurately tracks snapshot completeness without importing torch
     empty_hf = tmp_path / "hf_empty"
@@ -358,7 +349,7 @@ def test_thumbnail_auto_defaults_fast_pack_reuses_ai_and_job_finalizes(
     # 2. _clear_torch_cache() never eagerly imports torch when unloaded
     saved_torch = sys.modules.pop("torch", None)
     try:
-        RTX3070VRAMStageManager._clear_torch_cache()
+        clear_torch_cache()
         assert "torch" not in sys.modules
     finally:
         if saved_torch is not None:

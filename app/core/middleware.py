@@ -1,16 +1,20 @@
-"""HTTP middlewares for PNA loopback access, strict Origin CSRF protection, optional LAN auth, and request IDs."""
+"""HTTP middleware factories for PNA loopback access, strict Origin CSRF protection, LAN auth, and request IDs."""
 
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
 import structlog
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from app.core.security import verify_device_token
+
+MiddlewareFn = Callable[[Request, Callable[[Request], Awaitable[Response]]], Awaitable[Response]]
+
+_LAN_EXEMPT_PATHS = ("/api/pairing/start", "/api/pairing/complete")
 
 
 def is_allowed_origin(
@@ -26,25 +30,23 @@ def is_allowed_origin(
     return False
 
 
-class PrivateNetworkAccessMiddleware(BaseHTTPMiddleware):
-    """Send `Access-Control-Allow-Private-Network: true` strictly to allowlisted origins."""
+def create_pna_middleware(
+    allowed_origins: list[str],
+    allowed_origin_regex: str | None = None,
+) -> MiddlewareFn:
+    """Create middleware sending `Access-Control-Allow-Private-Network: true` strictly to allowlisted origins."""
+    allowed_set = set(allowed_origins)
+    compiled_regex = re.compile(allowed_origin_regex) if allowed_origin_regex else None
 
-    def __init__(
-        self,
-        app: object,
-        allowed_origins: list[str],
-        allowed_origin_regex: str | None = None,
-    ) -> None:
-        super().__init__(app)  # type: ignore[arg-type]
-        self._allowed_origins = set(allowed_origins)
-        self._origin_regex = re.compile(allowed_origin_regex) if allowed_origin_regex else None
-
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+    async def _pna_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
         response = await call_next(request)
         origin = request.headers.get("origin")
         if (
             origin
-            and is_allowed_origin(origin, self._allowed_origins, self._origin_regex)
+            and is_allowed_origin(origin, allowed_set, compiled_regex)
             and request.headers.get("access-control-request-private-network") == "true"
         ):
             response.headers["Access-Control-Allow-Private-Network"] = "true"
@@ -52,26 +54,26 @@ class PrivateNetworkAccessMiddleware(BaseHTTPMiddleware):
             del response.headers["access-control-allow-private-network"]
         return response
 
+    return _pna_middleware
 
-class StrictOriginMiddleware(BaseHTTPMiddleware):
-    """Block untrusted browser `Origin` requests to `/api/*` (defense against localhost CSRF & DNS rebinding)."""
 
-    def __init__(
-        self,
-        app: object,
-        allowed_origins: list[str],
-        allowed_origin_regex: str | None = None,
-    ) -> None:
-        super().__init__(app)  # type: ignore[arg-type]
-        self._allowed_origins = set(allowed_origins)
-        self._origin_regex = re.compile(allowed_origin_regex) if allowed_origin_regex else None
+def create_strict_origin_middleware(
+    allowed_origins: list[str],
+    allowed_origin_regex: str | None = None,
+) -> MiddlewareFn:
+    """Create middleware blocking untrusted browser `Origin` requests to `/api/*`."""
+    allowed_set = set(allowed_origins)
+    compiled_regex = re.compile(allowed_origin_regex) if allowed_origin_regex else None
 
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+    async def _strict_origin_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
         origin = request.headers.get("origin")
         if (
             origin
             and request.url.path.startswith("/api/")
-            and not is_allowed_origin(origin, self._allowed_origins, self._origin_regex)
+            and not is_allowed_origin(origin, allowed_set, compiled_regex)
         ):
             return JSONResponse(
                 status_code=403,
@@ -79,26 +81,28 @@ class StrictOriginMiddleware(BaseHTTPMiddleware):
             )
         return await call_next(request)
 
+    return _strict_origin_middleware
 
-class LanDeviceAuthMiddleware(BaseHTTPMiddleware):
-    """Enforce `X-VideOn-Device` HMAC token on `/api/*` only when `--lan` mode is enabled."""
 
-    _EXEMPT_PATHS = ("/api/pairing/start", "/api/pairing/complete")
+def create_lan_device_auth_middleware(
+    *,
+    lan_mode: bool,
+    get_secret: Callable[[], str] | str,
+) -> MiddlewareFn:
+    """Create middleware enforcing `X-VideOn-Device` HMAC token on `/api/*` when `--lan` mode is enabled."""
 
-    def __init__(self, app: object, *, lan_mode: bool, get_secret: object) -> None:
-        super().__init__(app)  # type: ignore[arg-type]
-        self._lan_mode = lan_mode
-        self._get_secret = get_secret
-
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+    async def _lan_auth_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
         if (
-            self._lan_mode
+            lan_mode
             and request.method != "OPTIONS"
             and request.url.path.startswith("/api/")
-            and request.url.path not in self._EXEMPT_PATHS
+            and request.url.path not in _LAN_EXEMPT_PATHS
         ):
             token = request.headers.get("x-videon-device", "")
-            secret = self._get_secret() if callable(self._get_secret) else str(self._get_secret)
+            secret = get_secret() if callable(get_secret) else str(get_secret)
             if not verify_device_token(token, str(secret)):
                 return JSONResponse(
                     status_code=401,
@@ -109,11 +113,16 @@ class LanDeviceAuthMiddleware(BaseHTTPMiddleware):
                 )
         return await call_next(request)
 
+    return _lan_auth_middleware
 
-class RequestIDMiddleware(BaseHTTPMiddleware):
-    """Bind a correlation request_id into structlog contextvars and response headers."""
 
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+def create_request_id_middleware() -> MiddlewareFn:
+    """Create middleware binding a correlation `request_id` into structlog contextvars and headers."""
+
+    async def _request_id_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
         req_id = request.headers.get("x-request-id") or str(uuid4())
         structlog.contextvars.clear_contextvars()
         structlog.contextvars.bind_contextvars(request_id=req_id)
@@ -123,3 +132,5 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
             return response
         finally:
             structlog.contextvars.clear_contextvars()
+
+    return _request_id_middleware

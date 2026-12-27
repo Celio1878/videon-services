@@ -512,22 +512,40 @@ def _apply_orientation_if_needed(frame: Any, orient_meta_deg: int, auto_enabled:
     return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
 
-class OpenCVVisionAnalyzer:
-    """Open-source OpenCV YuNet/Haar + HSV histogram scene-cut + FFmpeg scdet analyzer."""
+class AnalyzeFn(Protocol):
+    async def __call__(
+        self,
+        media_path: str,
+        *,
+        archetype: str,
+        workout_preset: str = "standard",
+    ) -> VisionAnalysisResult: ...
 
-    def __init__(self, media_runner: MediaRunner | None = None, *, models_dir: Path | None = None) -> None:
-        self._runner = media_runner
-        self._models_dir = models_dir
 
-    def _find_yunet_model(self) -> Path | None:
+@dataclass
+class VisionAnalyzerHandle:
+    """Zero-method handle exposing closure-backed OpenCV vision analysis functions."""
+
+    analyze: AnalyzeFn
+    unload: Any
+    unloaded: bool = False
+
+
+def create_opencv_vision_analyzer(
+    media_runner: MediaRunner | None = None,
+    *,
+    models_dir: Path | None = None,
+) -> VisionAnalyzerHandle:
+    """Create an open-source OpenCV YuNet/Haar + HSV histogram scene-cut + FFmpeg scdet analyzer handle."""
+
+    def _find_yunet_model() -> Path | None:
         candidates = [
-            *([] if self._models_dir is None else [self._models_dir / "face_detection_yunet_2023mar.onnx"]),
+            *([] if models_dir is None else [models_dir / "face_detection_yunet_2023mar.onnx"]),
             Path("./data/models/face_detection_yunet_2023mar.onnx"),
         ]
         return next((p for p in candidates if p.is_file()), None)
 
     def _analyze_sync(
-        self,
         media_path: str,
         *,
         archetype: str,
@@ -560,7 +578,7 @@ class OpenCVVisionAnalyzer:
             if total_frames > 0:
                 target_step = max(target_step, total_frames // max_samples)
 
-            yunet_path = self._find_yunet_model()
+            yunet_path = _find_yunet_model()
             yunet_detector = None
             if yunet_path is not None and hasattr(cv2, "FaceDetectorYN"):
                 try:
@@ -727,7 +745,6 @@ class OpenCVVisionAnalyzer:
         )
 
     async def analyze(
-        self,
         media_path: str,
         *,
         archetype: str,
@@ -739,18 +756,21 @@ class OpenCVVisionAnalyzer:
             if archetype in ("gym-workout", "maintenance", "music"):
                 return await ffmpeg_gym_motion_fallback(
                     media_path,
-                    self._runner,
+                    media_runner,
                     archetype=archetype,
                     workout_preset=workout_preset,
                 )
-            return await ffmpeg_scdet_fallback(media_path, self._runner)
+            return await ffmpeg_scdet_fallback(media_path, media_runner)
 
         return await asyncio.to_thread(
-            self._analyze_sync,
+            _analyze_sync,
             media_path,
             archetype=archetype,
             workout_preset=workout_preset,
         )
 
-    async def unload(self) -> None:
-        return None
+    async def unload() -> None:
+        handle.unloaded = True
+
+    handle = VisionAnalyzerHandle(analyze=analyze, unload=unload)
+    return handle

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import tempfile
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Protocol
 
 import numpy as np
 from sqlmodel import Session, select
@@ -15,80 +17,140 @@ from app.ingest.sync import read_mono_wav_float32
 from app.models.schema import AudioStream, MediaAsset, ScratchCacheEntry
 
 
-class ScratchCacheManager:
-    """Manages proxy/waveform/filmstrip cache files inside `scratch_dir` under an LRU byte quota."""
-
-    def __init__(self, scratch_dir: Path, max_gb: float = 20.0) -> None:
-        self.scratch_dir = scratch_dir.resolve()
-        self.scratch_dir.mkdir(parents=True, exist_ok=True)
-        self.max_bytes = int(max_gb * (1024**3))
-
-    def record_artifact(
+class RecordArtifactFn(Protocol):
+    def __call__(
         self,
         session: Session,
         *,
         media_asset_id: str,
         artifact_kind: str,
         file_path: Path,
-    ) -> ScratchCacheEntry:
-        resolved = file_path.resolve()
-        if not resolved.is_relative_to(self.scratch_dir):
-            raise PermissionError("Scratch artifact must reside inside scratch_dir")
-        size_bytes = resolved.stat().st_size if resolved.exists() else 0
-        existing = session.exec(select(ScratchCacheEntry).where(ScratchCacheEntry.file_path == str(resolved))).first()
-        now = datetime.now(tz=UTC)
-        if existing:
-            existing.size_bytes = size_bytes
-            existing.last_accessed_at = now
-            session.add(existing)
-            session.commit()
-            session.refresh(existing)
-            return existing
-        entry = ScratchCacheEntry(
-            media_asset_id=media_asset_id,
-            artifact_kind=artifact_kind,
-            file_path=str(resolved),
-            size_bytes=size_bytes,
-            last_accessed_at=now,
-        )
-        session.add(entry)
-        session.commit()
-        session.refresh(entry)
-        return entry
+    ) -> ScratchCacheEntry: ...
 
-    def prune_lru(self, session: Session, *, max_bytes_override: int | None = None) -> int:
-        """Evict oldest scratch cache files until total size is within quota. Never touches source media."""
-        limit = self.max_bytes if max_bytes_override is None else max_bytes_override
-        entries = list(
-            session.exec(select(ScratchCacheEntry).order_by(ScratchCacheEntry.last_accessed_at.asc())).all()  # type: ignore[attr-defined]
+
+class PruneLruFn(Protocol):
+    def __call__(
+        self,
+        session: Session,
+        *,
+        max_bytes_override: int | None = None,
+    ) -> int: ...
+
+
+@dataclass(frozen=True)
+class ScratchCacheHandle:
+    """Zero-method handle managing quota-capped LRU proxy/waveform/thumbnail cache files."""
+
+    scratch_dir: Path
+    max_bytes: int
+    record_artifact: RecordArtifactFn
+    prune_lru: PruneLruFn
+
+
+def record_scratch_artifact(
+    scratch_dir: Path,
+    session: Session,
+    *,
+    media_asset_id: str,
+    artifact_kind: str,
+    file_path: Path,
+) -> ScratchCacheEntry:
+    resolved = file_path.resolve()
+    if not resolved.is_relative_to(scratch_dir):
+        raise PermissionError("Scratch artifact must reside inside scratch_dir")
+    size_bytes = resolved.stat().st_size if resolved.exists() else 0
+    existing = session.exec(select(ScratchCacheEntry).where(ScratchCacheEntry.file_path == str(resolved))).first()
+    now = datetime.now(tz=UTC)
+    if existing:
+        existing.size_bytes = size_bytes
+        existing.last_accessed_at = now
+        session.add(existing)
+        session.commit()
+        session.refresh(existing)
+        return existing
+    entry = ScratchCacheEntry(
+        media_asset_id=media_asset_id,
+        artifact_kind=artifact_kind,
+        file_path=str(resolved),
+        size_bytes=size_bytes,
+        last_accessed_at=now,
+    )
+    session.add(entry)
+    session.commit()
+    session.refresh(entry)
+    return entry
+
+
+def prune_scratch_lru(
+    scratch_dir: Path,
+    max_bytes: int,
+    session: Session,
+    *,
+    max_bytes_override: int | None = None,
+) -> int:
+    """Evict oldest scratch cache files until total size is within quota. Never touches source media."""
+    limit = max_bytes if max_bytes_override is None else max_bytes_override
+    entries = list(
+        session.exec(select(ScratchCacheEntry).order_by(ScratchCacheEntry.last_accessed_at.asc())).all()  # type: ignore[attr-defined]
+    )
+    total = sum(e.size_bytes for e in entries)
+    evicted = 0
+    for entry in entries:
+        if total <= limit:
+            break
+        p = Path(entry.file_path).resolve()
+        if p.is_relative_to(scratch_dir) and p.exists():
+            p.unlink()
+        total -= entry.size_bytes
+        session.delete(entry)
+        evicted += 1
+    browse_dir = (scratch_dir / "browse_thumbs").resolve()
+    if total > limit and browse_dir.is_dir():
+        thumbs = sorted(
+            (t for t in browse_dir.iterdir() if t.is_file()),
+            key=lambda t: t.stat().st_mtime,
         )
-        total = sum(e.size_bytes for e in entries)
-        evicted = 0
-        for entry in entries:
+        for t_path in thumbs:
             if total <= limit:
                 break
-            p = Path(entry.file_path).resolve()
-            if p.is_relative_to(self.scratch_dir) and p.exists():
-                p.unlink()
-            total -= entry.size_bytes
-            session.delete(entry)
+            sz = t_path.stat().st_size
+            t_path.unlink(missing_ok=True)
+            total -= sz
             evicted += 1
-        # Also evict oldest pre-scan browse thumbnails if still over quota
-        browse_dir = (self.scratch_dir / "browse_thumbs").resolve()
-        if total > limit and browse_dir.is_dir():
-            thumbs = sorted(
-                (t for t in browse_dir.iterdir() if t.is_file()),
-                key=lambda t: t.stat().st_mtime,
-            )
-            for t_path in thumbs:
-                if total <= limit:
-                    break
-                sz = t_path.stat().st_size
-                t_path.unlink(missing_ok=True)
-                total -= sz
-                evicted += 1
-        session.commit()
-        return evicted
+    session.commit()
+    return evicted
+
+
+def create_scratch_cache(scratch_dir: Path, max_gb: float = 20.0) -> ScratchCacheHandle:
+    """Create a quota-capped LRU scratch cache handle backed by closure functions."""
+    resolved_dir = scratch_dir.resolve()
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    max_bytes = int(max_gb * (1024**3))
+
+    def _record(
+        session: Session,
+        *,
+        media_asset_id: str,
+        artifact_kind: str,
+        file_path: Path,
+    ) -> ScratchCacheEntry:
+        return record_scratch_artifact(
+            resolved_dir,
+            session,
+            media_asset_id=media_asset_id,
+            artifact_kind=artifact_kind,
+            file_path=file_path,
+        )
+
+    def _prune(session: Session, *, max_bytes_override: int | None = None) -> int:
+        return prune_scratch_lru(resolved_dir, max_bytes, session, max_bytes_override=max_bytes_override)
+
+    return ScratchCacheHandle(
+        scratch_dir=resolved_dir,
+        max_bytes=max_bytes,
+        record_artifact=_record,
+        prune_lru=_prune,
+    )
 
 
 async def extract_waveform_peaks(
@@ -140,7 +202,7 @@ async def generate_scrub_proxy_and_waveform(
     session: Session,
     *,
     asset: MediaAsset,
-    cache_mgr: ScratchCacheManager,
+    cache_mgr: ScratchCacheHandle,
     runner: MediaRunner,
 ) -> tuple[Path, Path]:
     """Generate a seekable 720p H.264 scrub proxy (`-g 15`) and waveform JSON in scratch cache."""

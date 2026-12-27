@@ -6,18 +6,19 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.color.grading import ensure_cube_lut_file
 from app.core.config import Settings
-from app.ingest.runner import SubprocessFFmpegRunner
+from app.ingest.runner import create_subprocess_ffmpeg_runner
 from app.llm.ollama import build_fallback_director_plan
 from app.main import create_app
 from app.stt.provider import SilenceInterval, STTResult
-from app.vision.analyzer import OpenCVVisionAnalyzer, detect_active_sets_from_energy
-from tests.fakes import FakeLLMProvider, FakeMediaRunner, FakeSTTProvider, FakeVisionAnalyzer
+from app.vision.analyzer import create_opencv_vision_analyzer, detect_active_sets_from_energy
+from tests.fakes import create_fake_llm_provider, create_fake_stt_provider
 
 
 def test_detect_active_sets_separates_two_sets_with_rest_gap() -> None:
@@ -52,7 +53,7 @@ def test_gym_grit_lut_and_fallback_plan(tmp_path: Path) -> None:
 
 def test_gym_workout_multiclip_bgm_pipeline_and_export(
     client: TestClient,
-    fake_providers: tuple[FakeMediaRunner, FakeSTTProvider, FakeVisionAnalyzer, FakeLLMProvider],
+    fake_providers: tuple[Any, Any, Any, Any],
     tmp_settings: Settings,
 ) -> None:
     runner, _stt, _vis, _llm = fake_providers
@@ -129,7 +130,7 @@ def test_gym_workout_multiclip_bgm_pipeline_and_export(
 
 @pytest.mark.media
 def test_real_ffmpeg_gym_multiclip_bgm_export(tmp_settings: Settings) -> None:
-    runner = SubprocessFFmpegRunner()
+    runner = create_subprocess_ffmpeg_runner()
     if not runner.capabilities().ffmpeg_available:
         pytest.skip("FFmpeg binary not installed")
 
@@ -178,19 +179,16 @@ def test_real_ffmpeg_gym_multiclip_bgm_export(tmp_settings: Settings) -> None:
         capture_output=True,
     )
 
-    class _SilentSTT:
-        async def transcribe(self, media_path: str, **kwargs: object) -> STTResult:
-            return STTResult(language="en", words=[], silences=[SilenceInterval(0, 500)])
-
-        async def unload(self) -> None:
-            return None
+    async def _silent_transcribe(media_path: str, **kwargs: object) -> STTResult:
+        _ = (media_path, kwargs)
+        return STTResult(language="en", words=[], silences=[SilenceInterval(0, 500)])
 
     app = create_app(
         tmp_settings,
         media_runner=runner,
-        stt_provider=_SilentSTT(),  # type: ignore[arg-type]
-        vision_analyzer=OpenCVVisionAnalyzer(media_runner=runner),
-        llm_provider=FakeLLMProvider(),
+        stt_provider=create_fake_stt_provider(transcribe_fn=_silent_transcribe),
+        vision_analyzer=create_opencv_vision_analyzer(media_runner=runner),
+        llm_provider=create_fake_llm_provider(),
     )
     with TestClient(app) as tc:
         proj = tc.post("/api/projects", json={"name": "Gym Real FFmpeg", "archetype": "gym-workout"}).json()

@@ -14,7 +14,7 @@ from app.color.grading import ColorGradeConfig, build_color_filter, ensure_cube_
 from app.core.config import Settings
 from app.export.nle import parse_otio
 from app.ingest.runner import FFmpegCapabilities
-from app.render.compiler import FFmpegFiltergraphBuilder, RenderSpec
+from app.render.compiler import RenderSpec, build_master_command, build_resolve_linux_dnxhr_command
 
 
 def test_audio_color_and_1440p60_render_compiler_nvenc_and_cpu_fallback(tmp_path: Path) -> None:
@@ -33,9 +33,7 @@ def test_audio_color_and_1440p60_render_compiler_nvenc_and_cpu_fallback(tmp_path
     spec_default = RenderSpec(
         input_path=tmp_path / "in.mp4", output_path=tmp_path / "out_1080.mp4", archetype="code-screen", lut_path=lut
     )
-    default_cmd = FFmpegFiltergraphBuilder.build_master_command(
-        spec_default, FFmpegCapabilities(True, True, True, True, True)
-    )
+    default_cmd = build_master_command(spec_default, FFmpegCapabilities(True, True, True, True, True))
     assert "scale=1920:1080:flags=spline" in " ".join(default_cmd)
 
     # Optional 1440p60 high-res master
@@ -46,15 +44,15 @@ def test_audio_color_and_1440p60_render_compiler_nvenc_and_cpu_fallback(tmp_path
         preset="1440p60",
         lut_path=lut,
     )
-    nvenc_cmd = FFmpegFiltergraphBuilder.build_master_command(spec, FFmpegCapabilities(True, True, True, True, True))
+    nvenc_cmd = build_master_command(spec, FFmpegCapabilities(True, True, True, True, True))
     assert "h264_nvenc" in nvenc_cmd
     assert "scale=2560:1440:flags=spline" in " ".join(nvenc_cmd)
     assert "bt709" in nvenc_cmd
 
-    cpu_cmd = FFmpegFiltergraphBuilder.build_master_command(spec, FFmpegCapabilities(True, True, False, False, True))
+    cpu_cmd = build_master_command(spec, FFmpegCapabilities(True, True, False, False, True))
     assert "libx264" in cpu_cmd
 
-    dnx_cmd = FFmpegFiltergraphBuilder.build_resolve_linux_dnxhr_command(tmp_path / "in.mp4", tmp_path / "out.mov")
+    dnx_cmd = build_resolve_linux_dnxhr_command(tmp_path / "in.mp4", tmp_path / "out.mov")
     assert "dnxhr_hq" in dnx_cmd and "pcm_s16le" in dnx_cmd
 
 
@@ -211,7 +209,7 @@ def test_deliver_subtitle_layout_remapping_overlays_and_security(
     unicode_dir.mkdir(parents=True, exist_ok=True)
     ulut = ensure_cube_lut_file(unicode_dir, "crisp_screen")
     validate_filter_text(f"lut3d='{ulut.as_posix()}'")
-    cmd = FFmpegFiltergraphBuilder.build_master_command(
+    cmd = build_master_command(
         RenderSpec(
             input_path=tmp_path / "in.mkv",
             output_path=tmp_path / "out.mp4",
@@ -461,11 +459,11 @@ async def test_real_ffmpeg_deliver_all_5_archetypes(tmp_path: Path, archetype: s
     """Real FFmpeg end-to-end Deliver verification across all 5 recipes, captions, overlays, split-screen, and DNxHR."""
     from fastapi.testclient import TestClient
 
-    from app.ingest.runner import SubprocessFFmpegRunner
+    from app.ingest.runner import create_subprocess_ffmpeg_runner
     from app.main import create_app
-    from tests.fakes import FakeLLMProvider, FakeSTTProvider, FakeVisionAnalyzer
+    from tests.fakes import create_fake_llm_provider, create_fake_stt_provider, create_fake_vision_analyzer
 
-    runner = SubprocessFFmpegRunner()
+    runner = create_subprocess_ffmpeg_runner()
     caps = runner.capabilities()
     if not caps.ffmpeg_available or not caps.ffprobe_available:
         pytest.skip("FFmpeg/FFprobe binary not installed")
@@ -541,9 +539,9 @@ async def test_real_ffmpeg_deliver_all_5_archetypes(tmp_path: Path, archetype: s
     app = create_app(
         settings,
         media_runner=runner,
-        stt_provider=FakeSTTProvider(),
-        vision_analyzer=FakeVisionAnalyzer(),
-        llm_provider=FakeLLMProvider(),
+        stt_provider=create_fake_stt_provider(),
+        vision_analyzer=create_fake_vision_analyzer(),
+        llm_provider=create_fake_llm_provider(),
     )
     with TestClient(app) as tc:
         proj = tc.post(

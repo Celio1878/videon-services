@@ -23,7 +23,7 @@ from app.core.db import create_db_engine, ensure_secure_dirs, init_db
 from app.export.nle import export_fcpxml, export_mlt, export_otio
 from app.extras.thumbnails import DEFAULT_THEME_BY_ARCHETYPE, THUMBNAIL_THEMES
 from app.graphics.renderer import remap_cues_to_clips
-from app.ingest.runner import FFmpegCapabilities, SubprocessFFmpegRunner
+from app.ingest.runner import FFmpegCapabilities, create_subprocess_ffmpeg_runner
 from app.main import create_app
 from app.models.dto import TimelineEditRequest
 from app.models.schema import (
@@ -36,11 +36,16 @@ from app.models.schema import (
     TimelineRevision,
 )
 from app.recipes.registry import RECIPE_REGISTRY, build_default_postprod_dict, get_recipe_spec
-from app.render.compiler import ClipSegmentSpec, FFmpegFiltergraphBuilder, RenderSpec
+from app.render.compiler import ClipSegmentSpec, RenderSpec, build_clip_segment_command, build_master_command
 from app.stt.provider import SilenceInterval, STTResult, TranscribedWord
 from app.timeline.edl import apply_timeline_edit
 from app.vision.analyzer import ActiveSetWindow, VisionAnalysisResult, detect_music_performance_bounds
-from tests.fakes import FakeLLMProvider, FakeMediaRunner, FakeSTTProvider, FakeVisionAnalyzer
+from tests.fakes import (
+    create_fake_llm_provider,
+    create_fake_media_runner,
+    create_fake_stt_provider,
+    create_fake_vision_analyzer,
+)
 
 
 def _make_synthetic_clip(out_path: Path, *, color: str = "blue", freq: int = 440, duration_s: float = 2.0) -> Path:
@@ -106,10 +111,10 @@ def test_recipe_registry_and_api_catalog(tmp_path: Path) -> None:
     )
     app = create_app(
         cfg,
-        media_runner=FakeMediaRunner(),
-        stt_provider=FakeSTTProvider(),
-        vision_analyzer=FakeVisionAnalyzer(),
-        llm_provider=FakeLLMProvider(),
+        media_runner=create_fake_media_runner(),
+        stt_provider=create_fake_stt_provider(),
+        vision_analyzer=create_fake_vision_analyzer(),
+        llm_provider=create_fake_llm_provider(),
     )
     client = TestClient(app)
     r_recipes = client.get("/api/recipes")
@@ -174,24 +179,28 @@ def test_music_recipe_preserves_mid_song_rests_and_trims_lead_edges(tmp_path: Pa
     assert bounds[0].start_ms == 2500
     assert bounds[0].end_ms == 27500
 
-    class _MusicSTT(FakeSTTProvider):
-        async def transcribe(
-            self,
-            media_path: str,
-            *,
-            language_hint: str = "auto",
-            tech_glossary: list[str] | None = None,
-            model_override: str | None = None,
-        ) -> STTResult:
-            return STTResult(
-                language="en",
-                words=[TranscribedWord("uh", 10_000, 10_400, "en", 0.9, is_filler=True)],
-                silences=[SilenceInterval(12_000, 15_000)],
-            )
+    async def _music_transcribe(
+        media_path: str,
+        *,
+        language_hint: str = "auto",
+        tech_glossary: list[str] | None = None,
+        model_override: str | None = None,
+    ) -> STTResult:
+        _ = (media_path, language_hint, tech_glossary, model_override)
+        return STTResult(
+            language="en",
+            words=[TranscribedWord("uh", 10_000, 10_400, "en", 0.9, is_filler=True)],
+            silences=[SilenceInterval(12_000, 15_000)],
+        )
 
-    class _MusicVision(FakeVisionAnalyzer):
-        async def analyze(self, media_path: str, *, archetype: str) -> VisionAnalysisResult:
-            return VisionAnalysisResult(active_sets=bounds)
+    async def _music_analyze(
+        media_path: str,
+        *,
+        archetype: str,
+        workout_preset: str = "standard",
+    ) -> VisionAnalysisResult:
+        _ = (media_path, archetype, workout_preset)
+        return VisionAnalysisResult(active_sets=bounds)
 
     cfg = Settings(
         data_dir=tmp_path / "data",
@@ -202,10 +211,10 @@ def test_music_recipe_preserves_mid_song_rests_and_trims_lead_edges(tmp_path: Pa
     )
     app = create_app(
         cfg,
-        media_runner=FakeMediaRunner(),
-        stt_provider=_MusicSTT(),
-        vision_analyzer=_MusicVision(),
-        llm_provider=FakeLLMProvider(),
+        media_runner=create_fake_media_runner(),
+        stt_provider=create_fake_stt_provider(transcribe_fn=_music_transcribe),
+        vision_analyzer=create_fake_vision_analyzer(analyze_fn=_music_analyze),
+        llm_provider=create_fake_llm_provider(),
     )
     client = TestClient(app)
     proj = client.post("/api/projects", json={"name": "GuitarSolo", "archetype": "music"}).json()
@@ -233,32 +242,35 @@ def test_maintenance_hybrid_timelapse_and_step_overlays(tmp_path: Path) -> None:
     bench = media_root / "pc_thermal_paste.mp4"
     bench.write_bytes(b"fake-video")
 
-    class _BenchSTT(FakeSTTProvider):
-        async def transcribe(
-            self,
-            media_path: str,
-            *,
-            language_hint: str = "auto",
-            tech_glossary: list[str] | None = None,
-            model_override: str | None = None,
-        ) -> STTResult:
-            return STTResult(
-                language="en",
-                words=[
-                    TranscribedWord("First", 500, 900, "en", 0.95),
-                    TranscribedWord("unscrew", 1000, 1500, "en", 0.95),
-                ],
-                silences=[],
-            )
+    async def _bench_transcribe(
+        media_path: str,
+        *,
+        language_hint: str = "auto",
+        tech_glossary: list[str] | None = None,
+        model_override: str | None = None,
+    ) -> STTResult:
+        _ = (media_path, language_hint, tech_glossary, model_override)
+        return STTResult(
+            language="en",
+            words=[
+                TranscribedWord("First", 500, 900, "en", 0.95),
+                TranscribedWord("unscrew", 1000, 1500, "en", 0.95),
+            ],
+            silences=[],
+        )
 
-    class _BenchVision(FakeVisionAnalyzer):
-        async def analyze(self, media_path: str, *, archetype: str) -> VisionAnalysisResult:
-            # 16s sustained hands-on bench work after speech -> auto 3x timelapse
-            return VisionAnalysisResult(
-                active_sets=[
-                    ActiveSetWindow(start_ms=4000, end_ms=20000, peak_energy=9.5, subject_cx=0.45, subject_cy=0.55)
-                ]
-            )
+    async def _bench_analyze(
+        media_path: str,
+        *,
+        archetype: str,
+        workout_preset: str = "standard",
+    ) -> VisionAnalysisResult:
+        _ = (media_path, archetype, workout_preset)
+        return VisionAnalysisResult(
+            active_sets=[
+                ActiveSetWindow(start_ms=4000, end_ms=20000, peak_energy=9.5, subject_cx=0.45, subject_cy=0.55)
+            ]
+        )
 
     cfg = Settings(
         data_dir=tmp_path / "data",
@@ -269,10 +281,10 @@ def test_maintenance_hybrid_timelapse_and_step_overlays(tmp_path: Path) -> None:
     )
     app = create_app(
         cfg,
-        media_runner=FakeMediaRunner(),
-        stt_provider=_BenchSTT(),
-        vision_analyzer=_BenchVision(),
-        llm_provider=FakeLLMProvider(),
+        media_runner=create_fake_media_runner(),
+        stt_provider=create_fake_stt_provider(transcribe_fn=_bench_transcribe),
+        vision_analyzer=create_fake_vision_analyzer(analyze_fn=_bench_analyze),
+        llm_provider=create_fake_llm_provider(),
     )
     client = TestClient(app)
     proj = client.post("/api/projects", json={"name": "PCBuildRepair", "archetype": "maintenance"}).json()
@@ -407,10 +419,10 @@ def test_multi_clip_cut_isolation_and_recursive_browse(tmp_path: Path) -> None:
     # Verify recursive /api/media/browse finds nested files
     app = create_app(
         cfg,
-        media_runner=FakeMediaRunner(),
-        stt_provider=FakeSTTProvider(),
-        vision_analyzer=FakeVisionAnalyzer(),
-        llm_provider=FakeLLMProvider(),
+        media_runner=create_fake_media_runner(),
+        stt_provider=create_fake_stt_provider(),
+        vision_analyzer=create_fake_vision_analyzer(),
+        llm_provider=create_fake_llm_provider(),
     )
     client = TestClient(app)
     browse = client.get("/api/media/browse")
@@ -431,7 +443,7 @@ def test_shorts_hdr_tonemap_and_hevc_codec_parity(tmp_path: Path) -> None:
         has_hdr_tonemap=True,
         has_vidstab=False,
     )
-    cmd = FFmpegFiltergraphBuilder.build_master_command(
+    cmd = build_master_command(
         RenderSpec(
             input_path=tmp_path / "hdr.mov",
             output_path=tmp_path / "short_hevc.mp4",
@@ -456,7 +468,7 @@ def test_shorts_hdr_tonemap_and_hevc_codec_parity(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_real_ffmpeg_react_pip_and_maintenance_4x_render(tmp_path: Path) -> None:
-    runner = SubprocessFFmpegRunner()
+    runner = create_subprocess_ffmpeg_runner()
     caps = runner.capabilities()
     if not caps.ffmpeg_available:
         pytest.skip("FFmpeg binary unavailable")
@@ -466,7 +478,7 @@ async def test_real_ffmpeg_react_pip_and_maintenance_4x_render(tmp_path: Path) -
 
     # 1. Real dual-cam PiP segment render (react)
     pip_out = tmp_path / "react_pip_seg.mp4"
-    pip_cmd = FFmpegFiltergraphBuilder.build_clip_segment_command(
+    pip_cmd = build_clip_segment_command(
         ClipSegmentSpec(
             source_in_ms=0,
             source_out_ms=1500,
@@ -493,7 +505,7 @@ async def test_real_ffmpeg_react_pip_and_maintenance_4x_render(tmp_path: Path) -
 
     # 2. Real 4.0x chained atempo timelapse segment render (maintenance)
     tl_out = tmp_path / "maint_4x.mp4"
-    tl_cmd = FFmpegFiltergraphBuilder.build_clip_segment_command(
+    tl_cmd = build_clip_segment_command(
         ClipSegmentSpec(
             source_in_ms=0,
             source_out_ms=2000,
