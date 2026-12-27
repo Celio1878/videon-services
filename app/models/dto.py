@@ -527,6 +527,9 @@ class ThumbnailPresetsResponse(BaseModel):
     backends: list[ThumbnailBackendInfo]
 
 
+from app.models.thumbnail_dto import ThumbnailCopyPayload
+
+
 class ThumbnailCandidateItem(BaseModel):
     id: str
     filename: str
@@ -537,6 +540,8 @@ class ThumbnailCandidateItem(BaseModel):
     combined_score: float
     label: str
     preview_url: str
+    asset_id: str = ""
+    asset_label: str = ""
 
 
 class ThumbnailCandidatesResponse(BaseModel):
@@ -556,6 +561,7 @@ class ThumbnailVariantItem(BaseModel):
     headline: str
     subheadline: str
     badge: str
+    language: str = "en"
 
 
 class ThumbnailRegenerateRequest(BaseModel):
@@ -588,6 +594,15 @@ class ThumbnailRegenerateRequest(BaseModel):
     overlay_text: bool = True
     use_ai_prompt: bool = True
     language: LanguageHintLiteral = "auto"
+    ui_language: LanguageHintLiteral | None = None
+    languages: list[LanguageCodeLiteral] | None = None
+    localized_copy: dict[str, ThumbnailCopyPayload] | None = None
+    asset_id: str | None = None
+    secondary_asset_id: str | None = None
+    backdrop_id: str | None = None
+    text_position: Literal["auto", "bottom", "top", "center"] = "auto"
+    text_align: Literal["auto", "left", "center", "right"] = "auto"
+    scrim_strength: float = Field(default=1.0, ge=0.0, le=1.6)
     output_dir: str | None = None
 
 
@@ -609,6 +624,7 @@ class ThumbnailRegenerateResponse(BaseModel):
     prompt_used: str
     width: int
     height: int
+    resolved_language: str = "en"
     items: list[ThumbnailVariantItem] = Field(default_factory=list)
 
 

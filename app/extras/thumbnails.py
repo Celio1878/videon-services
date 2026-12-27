@@ -15,8 +15,12 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
 from app.core.config import Settings, get_settings
-from app.core.languages import contains_cjk, is_cjk_language, normalize_language_code
+from app.core.languages import normalize_language_code
 from app.extras.enhancers import extract_video_frame_for_thumbnail
+from app.extras.thumbnail.backdrops import sanitize_diffusers_scene_prompt
+from app.extras.thumbnail.compositor import composite_social_thumbnail_core
+from app.extras.thumbnail.layout_controls import ThumbnailLayoutOptions
+from app.extras.thumbnail.localization import get_localized_thumb_strings
 from app.graphics.typography import load_multilingual_font, wrap_text_multilingual
 from app.ingest.runner import MediaRunner
 from app.jobs.vram import VRAMStageHandle
@@ -108,6 +112,8 @@ class KeyframeCandidate:
     exposure_score: float
     combined_score: float
     label: str
+    asset_id: str = ""
+    asset_label: str = ""
 
 
 @dataclass(frozen=True)
@@ -127,6 +133,7 @@ class ThumbnailGenerationResult:
     frame_pct: float
     width: int
     height: int
+    language: str = "en"
 
 
 THUMBNAIL_THEMES: dict[ThumbnailThemeId, ThumbnailTheme] = {
@@ -564,471 +571,28 @@ def composite_social_thumbnail(
     width: int | None = None,
     height: int | None = None,
     language: str = "en",
+    layout: ThumbnailLayoutOptions | None = None,
 ) -> Image.Image:
     """Render any of 8 distinct social thumbnail styles across 7 platform aspect ratios with CJK support."""
-    global _ACTIVE_THUMB_LANG, _ACTIVE_THUMB_TEXT
-    _ACTIVE_THUMB_LANG = normalize_language_code(language) if language and language != "auto" else "en"
-    _ACTIVE_THUMB_TEXT = f"{headline} {subheadline} {badge} {brand_handle}"
-    is_cjk_copy = is_cjk_language(_ACTIVE_THUMB_LANG) or contains_cjk(_ACTIVE_THUMB_TEXT)
     plat = SOCIAL_PLATFORMS.get(platform, SOCIAL_PLATFORMS["youtube"])
-    w = width or plat.width
-    h = height or plat.height
-    min_dim = min(w, h)
-    u = min_dim / 720.0  # Proportional layout scale factor across 16:9, 1.91:1, 1:1, 4:5, 9:16
-    is_tall = h > w * 1.1
     theme = THUMBNAIL_THEMES.get(theme_id, THUMBNAIL_THEMES["cinema_amber"])
-
-    clean_headline = (headline or "VideOn Studio").strip()[:68]
-    display_headline = clean_headline if is_cjk_copy else clean_headline.upper()
-    clean_badge = (badge or plat.label).strip()[:26]
-    if not is_cjk_copy:
-        clean_badge = clean_badge.upper()
-    clean_sub = (subheadline or "").strip()[:88]
-    clean_handle = (brand_handle or "").strip()[:32]
-    margin = int(round(44 * u))
-    _ = display_headline
-
-    # --- Style 1: YouTube Bold Impact ---
-    if style == "youtube_bold_impact":
-        photo = _fit_photo(base_img, w, h, theme, enhance=enhance_frame)
-        rgba = photo.convert("RGBA")
-        if overlay_text:
-            rgba = _draw_linear_scrim(rgba, start_ratio=0.72, max_alpha=215, direction="left")
-            rgba = _draw_linear_scrim(rgba, start_ratio=0.45, max_alpha=225, direction="bottom")
-            # Subtle translucent diagonal energy slash composited on its own RGBA layer
-            slash_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            slash_draw = ImageDraw.Draw(slash_layer)
-            slash_w = max(8, int(14 * u))
-            slash_draw.polygon(
-                [(0, h), (int(w * 0.14), h), (int(w * 0.24), 0), (int(w * 0.24) - slash_w, 0)],
-                fill=(*theme.accent, 42),
-            )
-            rgba = Image.alpha_composite(rgba, slash_layer)
-            draw = ImageDraw.Draw(rgba)
-            # Top accent bar
-            draw.rectangle([0, 0, w, max(6, int(10 * u))], fill=(*theme.accent, 255))
-            badge_font = _load_style_font("condensed", int(24 * u), bold=True)
-            _draw_pill_badge(
-                draw,
-                margin,
-                margin,
-                clean_badge,
-                badge_font,
-                bg_rgba=(*theme.accent, 255),
-                fg_rgba=(10, 12, 20, 255),
-                pad_x=int(20 * u),
-                pad_y=int(10 * u),
-                radius=int(10 * u),
-            )
-            title_size = int((76 if not is_tall else 64) * u)
-            title_font = _load_style_font("condensed", title_size, bold=True)
-            max_chars = 16 if is_tall else 18
-            lines = _wrap_headline(clean_headline.upper(), max_chars=max_chars, max_lines=3 if is_tall else 2)
-            line_h = int(title_size * 1.08)
-            safe_bottom = int(96 * u if not is_tall else 180 * u)
-            y_pos = h - safe_bottom - line_h * len(lines) - (int(42 * u) if clean_sub else 0)
-            stroke_w = max(2, int(5 * u))
-            for line in lines:
-                draw.text((margin + int(5 * u), y_pos + int(5 * u)), line, fill=(0, 0, 0, 220), font=title_font)
-                draw.text(
-                    (margin, y_pos),
-                    line,
-                    fill=(*theme.text, 255),
-                    font=title_font,
-                    stroke_width=stroke_w,
-                    stroke_fill=(8, 10, 16, 255),
-                )
-                y_pos += line_h
-            meta_line = "  ·  ".join(x for x in (clean_sub, clean_handle) if x)
-            if meta_line:
-                sub_font = _load_style_font("sans", int(23 * u), bold=True)
-                draw.text((margin, y_pos + int(10 * u)), meta_line[:58], fill=(*theme.muted, 255), font=sub_font)
-        return rgba.convert("RGB")
-
-    # --- Style 2: LinkedIn Editorial ---
-    if style == "linkedin_editorial":
-        canvas = _render_gradient_backdrop(w, h, theme, diagonal=True).convert("RGBA")
-        if is_tall:
-            photo_h = int(h * 0.56)
-            photo = _fit_photo(base_img, w, photo_h, theme, enhance=enhance_frame)
-            canvas.paste(photo, (0, 0))
-            draw = ImageDraw.Draw(canvas)
-            draw.rectangle([0, photo_h, w, photo_h + max(4, int(6 * u))], fill=(*theme.accent, 255))
-            panel_x, panel_y, panel_w = margin, photo_h + int(42 * u), w - margin * 2
-        else:
-            split_x = int(w * 0.48)
-            photo = _fit_photo(base_img, w - split_x, h, theme, enhance=enhance_frame)
-            canvas.paste(photo, (split_x, 0))
-            draw = ImageDraw.Draw(canvas)
-            draw.rectangle([split_x - max(4, int(5 * u)), 0, split_x, h], fill=(*theme.accent, 255))
-            panel_x, panel_y, panel_w = margin, margin, split_x - margin * 2
-
-        if overlay_text:
-            # Subtle left accent rule
-            draw.rectangle(
-                [panel_x, panel_y, panel_x + int(56 * u), panel_y + max(4, int(6 * u))],
-                fill=(*theme.accent, 255),
-            )
-            kicker_font = _load_style_font("sans", int(19 * u), bold=True)
-            draw.text((panel_x, panel_y + int(18 * u)), clean_badge, fill=(*theme.accent, 255), font=kicker_font)
-
-            title_size = int((50 if not is_tall else 56) * u)
-            title_font = _load_style_font("sans", title_size, bold=True)
-            max_chars = max(12, int(panel_w / max(10.0, title_size * 0.58)))
-            lines = _wrap_headline(clean_headline, max_chars=max_chars, max_lines=3)
-            ty = panel_y + int(56 * u)
-            for line in lines:
-                draw.text((panel_x, ty), line, fill=(*theme.text, 255), font=title_font)
-                ty += int(title_size * 1.18)
-
-            if clean_sub:
-                sub_size = int(22 * u)
-                sub_font = _load_style_font("sans", sub_size, bold=False)
-                sub_lines = _wrap_headline(
-                    clean_sub,
-                    max_chars=max(18, int(panel_w / max(8.0, sub_size * 0.54))),
-                    max_lines=2,
-                )
-                sy = ty + int(18 * u)
-                for sl in sub_lines:
-                    draw.text((panel_x, sy), sl, fill=(203, 213, 225, 255), font=sub_font)
-                    sy += int(sub_size * 1.32)
-
-            footer_y = h - margin - int(28 * u)
-            # Subtle divider rule
-            foot_bg = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            ImageDraw.Draw(foot_bg).rectangle(
-                [panel_x, footer_y - int(14 * u), panel_x + panel_w, footer_y - int(12 * u)],
-                fill=(71, 85, 105, 190),
-            )
-            canvas = Image.alpha_composite(canvas, foot_bg)
-            draw = ImageDraw.Draw(canvas)
-            foot_font = _load_style_font("mono", int(18 * u), bold=True)
-            foot_text = clean_handle or "VIDEON STUDIO"
-            draw.text((panel_x, footer_y), foot_text, fill=(*theme.muted, 255), font=foot_font)
-        return canvas.convert("RGB")
-
-    # --- Style 3: Twitch Neon HUD ---
-    if style == "twitch_neon_hud":
-        photo = _fit_photo(base_img, w, h, theme, enhance=enhance_frame)
-        rgba = photo.convert("RGBA")
-        rgba = _draw_scanlines(rgba, step=max(4, int(5 * u)), alpha=26)
-        if overlay_text:
-            rgba = _draw_linear_scrim(rgba, start_ratio=0.38, max_alpha=225, direction="bottom", color=(10, 8, 20))
-            draw = ImageDraw.Draw(rgba)
-            _draw_corner_brackets(
-                draw, w, h, theme.accent, margin=int(24 * u), arm=int(64 * u), thickness=max(3, int(6 * u))
-            )
-            badge_font = _load_style_font("mono", int(22 * u), bold=True)
-            _draw_pill_badge(
-                draw,
-                margin,
-                margin,
-                clean_badge,
-                badge_font,
-                bg_rgba=(14, 10, 28, 230),
-                fg_rgba=(*theme.text, 255),
-                pad_x=int(18 * u),
-                pad_y=int(10 * u),
-                radius=int(8 * u),
-                dot_color=(244, 63, 94, 255),
-            )
-            # Skewed neon accent bar above headline
-            title_size = int(66 * u)
-            title_font = _load_style_font("condensed", title_size, bold=True)
-            lines = _wrap_headline(clean_headline.upper(), max_chars=18 if is_tall else 22, max_lines=2)
-            bar_y = h - int(112 * u) - int(title_size * 1.1) * len(lines)
-            draw.polygon(
-                [
-                    (margin, bar_y),
-                    (margin + int(160 * u), bar_y),
-                    (margin + int(146 * u), bar_y + max(6, int(10 * u))),
-                    (margin, bar_y + max(6, int(10 * u))),
-                ],
-                fill=(*theme.accent, 255),
-            )
-            ty = bar_y + int(18 * u)
-            for line in lines:
-                draw.text((margin + int(4 * u), ty + int(4 * u)), line, fill=(*theme.accent, 140), font=title_font)
-                draw.text((margin, ty), line, fill=(*theme.text, 255), font=title_font)
-                ty += int(title_size * 1.1)
-
-            mono_font = _load_style_font("mono", int(19 * u), bold=True)
-            hud_text = " // ".join(x for x in (clean_sub or plat.aspect, clean_handle or "VOD 60FPS") if x)
-            draw.rectangle([margin, h - int(74 * u), w - margin, h - int(72 * u)], fill=(*theme.accent, 160))
-            draw.text((margin, h - int(60 * u)), hud_text[:64], fill=(*theme.muted, 255), font=mono_font)
-        return rgba.convert("RGB")
-
-    # --- Style 4: X / Twitter Minimal Punch ---
-    if style == "x_minimal_punch":
-        photo = _fit_photo(base_img, w, h, theme, enhance=enhance_frame)
-        rgba = _apply_vignette(photo, strength=0.45).convert("RGBA")
-        if overlay_text:
-            rgba = _draw_linear_scrim(rgba, start_ratio=0.35, max_alpha=215, direction="bottom", color=(8, 10, 15))
-            draw = ImageDraw.Draw(rgba)
-            pad = int(56 * u)
-            # Crisp thin inner border
-            draw.rounded_rectangle(
-                [int(22 * u), int(22 * u), w - int(22 * u), h - int(22 * u)],
-                radius=int(20 * u),
-                outline=(255, 255, 255, 48),
-                width=max(1, int(2 * u)),
-            )
-            chip_font = _load_style_font("sans", int(19 * u), bold=True)
-            _draw_pill_badge(
-                draw,
-                pad,
-                pad,
-                clean_badge,
-                chip_font,
-                bg_rgba=(15, 23, 42, 200),
-                fg_rgba=(*theme.accent, 255),
-                pad_x=int(18 * u),
-                pad_y=int(9 * u),
-                radius=int(24 * u),
-            )
-            title_size = int(60 * u)
-            title_font = _load_style_font("sans", title_size, bold=True)
-            lines = _wrap_headline(clean_headline, max_chars=18 if is_tall else 22, max_lines=3)
-            ty = h - pad - int(title_size * 1.16) * len(lines) - int(52 * u)
-            for line in lines:
-                draw.text((pad, ty), line, fill=(255, 255, 255, 255), font=title_font)
-                ty += int(title_size * 1.16)
-
-            draw.rectangle([pad, ty + int(8 * u), pad + int(72 * u), ty + int(12 * u)], fill=(*theme.accent, 255))
-            foot_font = _load_style_font("sans", int(22 * u), bold=False)
-            foot_txt = "  ·  ".join(x for x in (clean_sub, clean_handle) if x)
-            if foot_txt:
-                draw.text((pad, ty + int(22 * u)), foot_txt[:60], fill=(203, 213, 225, 255), font=foot_font)
-        return rgba.convert("RGB")
-
-    # --- Style 5: Split-Screen Collage ---
-    if style == "split_screen_collage":
-        canvas = Image.new("RGB", (w, h), theme.bg_start)
-        if secondary_img is None and base_img is not None:
-            # Generate a dynamic close-up secondary frame when only 1 frame is available
-            bw, bh = base_img.size
-            crop_box = (int(bw * 0.14), int(bh * 0.08), int(bw * 0.86), int(bh * 0.82))
-            sec_source: Image.Image | None = base_img.crop(crop_box)
-        else:
-            sec_source = secondary_img
-
-        if is_tall:
-            half_h = h // 2
-            top_p = _fit_photo(base_img, w, half_h, theme, enhance=enhance_frame)
-            bot_p = _fit_photo(sec_source, w, h - half_h, theme, enhance=enhance_frame)
-            canvas.paste(top_p, (0, 0))
-            canvas.paste(bot_p, (0, half_h))
-            rgba = canvas.convert("RGBA")
-            draw = ImageDraw.Draw(rgba)
-            div_t = max(6, int(10 * u))
-            draw.rectangle([0, half_h - div_t // 2, w, half_h + div_t // 2], fill=(*theme.accent, 255))
-            badge_font = _load_style_font("condensed", int(26 * u), bold=True)
-            bw_est = max(140, len(clean_badge) * int(15 * u) + int(42 * u))
-            _draw_pill_badge(
-                draw,
-                (w - bw_est) // 2,
-                half_h - int(26 * u),
-                clean_badge,
-                badge_font,
-                bg_rgba=(*theme.accent, 255),
-                fg_rgba=(10, 12, 20, 255),
-                pad_x=int(20 * u),
-                pad_y=int(10 * u),
-                radius=int(24 * u),
-            )
-        else:
-            half_w = w // 2
-            left_p = _fit_photo(base_img, half_w, h, theme, enhance=enhance_frame)
-            right_p = _fit_photo(sec_source, w - half_w, h, theme, enhance=enhance_frame)
-            canvas.paste(left_p, (0, 0))
-            canvas.paste(right_p, (half_w, 0))
-            rgba = canvas.convert("RGBA")
-            draw = ImageDraw.Draw(rgba)
-            slant = int(38 * u)
-            div_t = max(6, int(10 * u))
-            draw.polygon(
-                [
-                    (half_w + slant - div_t // 2, 0),
-                    (half_w + slant + div_t // 2, 0),
-                    (half_w - slant + div_t // 2, h),
-                    (half_w - slant - div_t // 2, h),
-                ],
-                fill=(*theme.accent, 255),
-            )
-            badge_font = _load_style_font("condensed", int(25 * u), bold=True)
-            _draw_pill_badge(
-                draw,
-                half_w - int(110 * u),
-                margin,
-                clean_badge,
-                badge_font,
-                bg_rgba=(*theme.accent, 255),
-                fg_rgba=(10, 12, 20, 255),
-                pad_x=int(20 * u),
-                pad_y=int(10 * u),
-                radius=int(22 * u),
-            )
-
-        if overlay_text:
-            rgba = _draw_linear_scrim(rgba, start_ratio=0.58, max_alpha=235, direction="bottom")
-            draw = ImageDraw.Draw(rgba)
-            title_size = int(62 * u)
-            title_font = _load_style_font("condensed", title_size, bold=True)
-            lines = _wrap_headline(clean_headline.upper(), max_chars=22 if not is_tall else 16, max_lines=2)
-            ty = h - margin - int(title_size * 1.1) * len(lines) - (int(34 * u) if clean_sub else 0)
-            for line in lines:
-                draw.text(
-                    (margin, ty),
-                    line,
-                    fill=(*theme.text, 255),
-                    font=title_font,
-                    stroke_width=max(2, int(4 * u)),
-                    stroke_fill=(8, 10, 16, 255),
-                )
-                ty += int(title_size * 1.1)
-            if clean_sub or clean_handle:
-                sub_font = _load_style_font("sans", int(21 * u), bold=True)
-                draw.text(
-                    (margin, ty + int(6 * u)),
-                    "  ·  ".join(x for x in (clean_sub, clean_handle) if x)[:64],
-                    fill=(*theme.muted, 255),
-                    font=sub_font,
-                )
-        return rgba.convert("RGB")
-
-    # --- Style 6: Magazine Cover ---
-    if style == "magazine_cover":
-        photo = _fit_photo(base_img, w, h, theme, enhance=enhance_frame)
-        rgba = photo.convert("RGBA")
-        if overlay_text:
-            rgba = _draw_linear_scrim(rgba, start_ratio=0.45, max_alpha=235, direction="bottom", color=(10, 9, 12))
-            draw = ImageDraw.Draw(rgba)
-            # Top editorial masthead band
-            mast_h = int(112 * u if is_tall else 84 * u)
-            draw.rectangle([0, 0, w, mast_h], fill=(10, 10, 14, 215))
-            draw.rectangle([0, mast_h, w, mast_h + max(2, int(3 * u))], fill=(*theme.accent, 255))
-            mast_font = _load_style_font("serif", int(46 * u if is_tall else 36 * u), bold=True)
-            draw.text((margin, int(22 * u)), clean_handle.upper() or "VIDEON", fill=(*theme.text, 255), font=mast_font)
-            issue_font = _load_style_font("mono", int(18 * u), bold=True)
-            issue_bbox = draw.textbbox((0, 0), clean_badge, font=issue_font)
-            draw.text(
-                (w - margin - (issue_bbox[2] - issue_bbox[0]), int(36 * u)),
-                clean_badge,
-                fill=(*theme.accent, 255),
-                font=issue_font,
-            )
-
-            # Frame outline
-            draw.rectangle(
-                [int(16 * u), int(16 * u), w - int(16 * u), h - int(16 * u)],
-                outline=(255, 255, 255, 70),
-                width=max(1, int(2 * u)),
-            )
-
-            title_size = int(66 * u if is_tall else 56 * u)
-            title_font = _load_style_font("serif", title_size, bold=True)
-            lines = _wrap_headline(clean_headline, max_chars=15 if is_tall else 22, max_lines=3)
-            ty = h - margin - int(title_size * 1.12) * len(lines) - int(58 * u)
-            for line in lines:
-                draw.text((margin, ty), line, fill=(255, 255, 255, 255), font=title_font)
-                ty += int(title_size * 1.12)
-
-            if clean_sub:
-                sub_font = _load_style_font("serif", int(24 * u), bold=False)
-                draw.rectangle(
-                    [margin, ty + int(10 * u), margin + int(5 * u), ty + int(42 * u)],
-                    fill=(*theme.accent, 255),
-                )
-                draw.text(
-                    (margin + int(18 * u), ty + int(12 * u)),
-                    clean_sub[:54],
-                    fill=(*theme.muted, 255),
-                    font=sub_font,
-                )
-        return rgba.convert("RGB")
-
-    # --- Style 7: Dark Duotone Tech ---
-    if style == "dark_duotone_tech":
-        raw_p = _fit_photo(base_img, w, h, theme, enhance=False)
-        duotone = _apply_duotone(raw_p, theme.bg_start, theme.accent)
-        rgba = duotone.convert("RGBA")
-        rgba = _draw_dot_grid(rgba, theme.text, spacing=max(24, int(36 * u)), alpha=28)
-        if overlay_text:
-            rgba = _draw_linear_scrim(rgba, start_ratio=0.35, max_alpha=210, direction="bottom", color=(6, 10, 18))
-            draw = ImageDraw.Draw(rgba)
-            card_pad = int(34 * u)
-            title_size = int(54 * u)
-            title_font = _load_style_font("mono", title_size, bold=True)
-            lines = _wrap_headline(clean_headline, max_chars=16 if is_tall else 20, max_lines=3)
-            card_h = int(title_size * 1.2) * len(lines) + int(130 * u)
-            card_y = h - margin - card_h
-            draw.rounded_rectangle(
-                [margin, card_y, w - margin, h - margin],
-                radius=int(18 * u),
-                fill=(8, 12, 22, 215),
-                outline=(*theme.accent, 180),
-                width=max(2, int(3 * u)),
-            )
-            kicker_font = _load_style_font("mono", int(20 * u), bold=True)
-            draw.text(
-                (margin + card_pad, card_y + int(24 * u)),
-                f"> {clean_badge}",
-                fill=(*theme.accent, 255),
-                font=kicker_font,
-            )
-            ty = card_y + int(62 * u)
-            for line in lines:
-                draw.text((margin + card_pad, ty), line, fill=(*theme.text, 255), font=title_font)
-                ty += int(title_size * 1.2)
-            foot_font = _load_style_font("mono", int(19 * u), bold=False)
-            foot_txt = "  |  ".join(x for x in (clean_sub, clean_handle or "LOCAL AI") if x)
-            draw.text(
-                (margin + card_pad, h - margin - int(40 * u)),
-                foot_txt[:60],
-                fill=(*theme.muted, 255),
-                font=foot_font,
-            )
-        return rgba.convert("RGB")
-
-    # --- Style 8: Clean Photo-First ---
-    photo = _fit_photo(base_img, w, h, theme, enhance=enhance_frame)
-    rgba = photo.convert("RGBA")
-    if overlay_text:
-        rgba = _draw_linear_scrim(rgba, start_ratio=0.62, max_alpha=185, direction="bottom")
-        draw = ImageDraw.Draw(rgba)
-        if clean_badge:
-            badge_font = _load_style_font("sans", int(18 * u), bold=True)
-            _draw_pill_badge(
-                draw,
-                margin,
-                margin,
-                clean_badge,
-                badge_font,
-                bg_rgba=(8, 10, 16, 155),
-                fg_rgba=(255, 255, 255, 235),
-                pad_x=int(16 * u),
-                pad_y=int(8 * u),
-                radius=int(20 * u),
-            )
-        title_size = int(46 * u)
-        title_font = _load_style_font("sans", title_size, bold=True)
-        lines = _wrap_headline(clean_headline, max_chars=22 if is_tall else 28, max_lines=2)
-        ty = h - margin - int(title_size * 1.18) * len(lines)
-        for line in lines:
-            draw.text((margin + int(2 * u), ty + int(2 * u)), line, fill=(0, 0, 0, 160), font=title_font)
-            draw.text((margin, ty), line, fill=(255, 255, 255, 250), font=title_font)
-            ty += int(title_size * 1.18)
-        if clean_handle:
-            hf = _load_style_font("sans", int(19 * u), bold=False)
-            hb = draw.textbbox((0, 0), clean_handle, font=hf)
-            draw.text(
-                (w - margin - (hb[2] - hb[0]), margin + int(6 * u)),
-                clean_handle,
-                fill=(255, 255, 255, 200),
-                font=hf,
-            )
-    return rgba.convert("RGB")
+    return composite_social_thumbnail_core(
+        base_img,
+        headline=headline,
+        badge=badge,
+        subheadline=subheadline,
+        brand_handle=brand_handle,
+        plat_spec=plat,
+        style=style,
+        theme=theme,
+        secondary_img=secondary_img,
+        enhance_frame=enhance_frame,
+        overlay_text=overlay_text,
+        width=width,
+        height=height,
+        language=language,
+        layout=layout,
+    )
 
 
 def composite_thumbnail_image(
@@ -1411,6 +975,7 @@ async def regenerate_project_thumbnail(
     precomputed_base_img: Image.Image | None = None,
     precomputed_backend_used: str | None = None,
     precomputed_fallback_reason: str | None = None,
+    layout: ThumbnailLayoutOptions | None = None,
 ) -> ThumbnailGenerationResult:
     """Regenerate a single platform thumbnail using Ollama copywriting + 8-style art engine."""
     plat_spec = SOCIAL_PLATFORMS.get(platform, SOCIAL_PLATFORMS["youtube"])
@@ -1418,9 +983,11 @@ async def regenerate_project_thumbnail(
     resolved_theme: ThumbnailThemeId = theme_id or DEFAULT_THEME_BY_ARCHETYPE.get(archetype, "cinema_amber")
     resolved_lang = normalize_language_code(language) if language and language != "auto" else "en"
 
-    ai_headline = project_name[:52] or f"VideOn {archetype}"
-    ai_subheadline = f"{preset_label} · {plat_spec.label}"
-    ai_badge = plat_spec.label.upper()[:24]
+    loc_strings = get_localized_thumb_strings(resolved_lang)
+    arch_badge = str(loc_strings["archetype_badges"].get(archetype, archetype.upper()))
+    ai_headline = project_name[:52] or str(loc_strings["fallback_headline"])
+    ai_subheadline = f"{preset_label} · {arch_badge}"
+    ai_badge = arch_badge[:24]
     ai_prompt = (
         user_prompt.strip()
         or f"Cinematic {plat_spec.label} thumbnail background for {archetype} ({concrete_style}), dramatic lighting"
@@ -1477,7 +1044,7 @@ async def regenerate_project_thumbnail(
                 base_img = await asyncio.to_thread(
                     _run_diffusers_thumbnail_sync,
                     backend=resolved_backend,
-                    prompt=ai_prompt,
+                    prompt=sanitize_diffusers_scene_prompt(ai_prompt),
                     hf_home=settings.hf_home,
                     width=diff_w,
                     height=diff_h,
@@ -1511,6 +1078,7 @@ async def regenerate_project_thumbnail(
         enhance_frame=enhance_frame,
         overlay_text=overlay_text,
         language=resolved_lang,
+        layout=layout,
     )
     save_thumbnail_image(rendered, out_path, fmt=output_format)
     return ThumbnailGenerationResult(
@@ -1529,6 +1097,7 @@ async def regenerate_project_thumbnail(
         frame_pct=effective_frame_pct,
         width=rendered.width,
         height=rendered.height,
+        language=resolved_lang,
     )
 
 

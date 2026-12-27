@@ -2167,6 +2167,83 @@
         "title": "SyncResultItem",
         "type": "object"
       },
+      "ThumbnailBackdropRequest": {
+        "properties": {
+          "backend": {
+            "default": "sana_sprint",
+            "enum": [
+              "sana_sprint",
+              "flux_schnell_nf4"
+            ],
+            "title": "Backend",
+            "type": "string"
+          },
+          "orientation": {
+            "default": "landscape",
+            "enum": [
+              "landscape",
+              "portrait"
+            ],
+            "title": "Orientation",
+            "type": "string"
+          },
+          "prompt": {
+            "maxLength": 400,
+            "minLength": 1,
+            "title": "Prompt",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "title": "ThumbnailBackdropRequest",
+        "type": "object"
+      },
+      "ThumbnailBackdropResponse": {
+        "properties": {
+          "backdrop_id": {
+            "title": "Backdrop Id",
+            "type": "string"
+          },
+          "backend_used": {
+            "title": "Backend Used",
+            "type": "string"
+          },
+          "fallback_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback Reason"
+          },
+          "orientation": {
+            "title": "Orientation",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "backdrop_id",
+          "url",
+          "backend_used",
+          "orientation"
+        ],
+        "title": "ThumbnailBackdropResponse",
+        "type": "object"
+      },
       "ThumbnailBackendInfo": {
         "properties": {
           "available": {
@@ -2228,6 +2305,16 @@
       },
       "ThumbnailCandidateItem": {
         "properties": {
+          "asset_id": {
+            "default": "",
+            "title": "Asset Id",
+            "type": "string"
+          },
+          "asset_label": {
+            "default": "",
+            "title": "Asset Label",
+            "type": "string"
+          },
           "combined_score": {
             "title": "Combined Score",
             "type": "number"
@@ -2300,6 +2387,30 @@
         "title": "ThumbnailCandidatesResponse",
         "type": "object"
       },
+      "ThumbnailCopyPayload": {
+        "properties": {
+          "badge": {
+            "default": "",
+            "maxLength": 36,
+            "title": "Badge",
+            "type": "string"
+          },
+          "headline": {
+            "default": "",
+            "maxLength": 90,
+            "title": "Headline",
+            "type": "string"
+          },
+          "subheadline": {
+            "default": "",
+            "maxLength": 120,
+            "title": "Subheadline",
+            "type": "string"
+          }
+        },
+        "title": "ThumbnailCopyPayload",
+        "type": "object"
+      },
       "ThumbnailDeleteResponse": {
         "properties": {
           "filename": {
@@ -2321,6 +2432,168 @@
           "removed"
         ],
         "title": "ThumbnailDeleteResponse",
+        "type": "object"
+      },
+      "ThumbnailIdeaItem": {
+        "properties": {
+          "angle": {
+            "title": "Angle",
+            "type": "string"
+          },
+          "badge": {
+            "title": "Badge",
+            "type": "string"
+          },
+          "headline": {
+            "title": "Headline",
+            "type": "string"
+          },
+          "subheadline": {
+            "title": "Subheadline",
+            "type": "string"
+          },
+          "visual_prompt": {
+            "title": "Visual Prompt",
+            "type": "string"
+          }
+        },
+        "required": [
+          "angle",
+          "headline",
+          "subheadline",
+          "badge",
+          "visual_prompt"
+        ],
+        "title": "ThumbnailIdeaItem",
+        "type": "object"
+      },
+      "ThumbnailIdeasRequest": {
+        "properties": {
+          "asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
+          },
+          "count": {
+            "default": 4,
+            "maximum": 5.0,
+            "minimum": 2.0,
+            "title": "Count",
+            "type": "integer"
+          },
+          "frame_pct": {
+            "default": 0.25,
+            "maximum": 0.95,
+            "minimum": 0.0,
+            "title": "Frame Pct",
+            "type": "number"
+          },
+          "language": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "en",
+              "pt-BR",
+              "es",
+              "de",
+              "zh",
+              "fr",
+              "it"
+            ],
+            "title": "Language",
+            "type": "string"
+          },
+          "platform": {
+            "default": "youtube",
+            "enum": [
+              "youtube",
+              "shorts_reels",
+              "linkedin_feed",
+              "social_square",
+              "instagram_portrait",
+              "twitch_vod",
+              "x_twitter"
+            ],
+            "title": "Platform",
+            "type": "string"
+          },
+          "style": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "youtube_bold_impact",
+              "linkedin_editorial",
+              "twitch_neon_hud",
+              "x_minimal_punch",
+              "split_screen_collage",
+              "magazine_cover",
+              "dark_duotone_tech",
+              "clean_photo_first"
+            ],
+            "title": "Style",
+            "type": "string"
+          },
+          "ui_language": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "en",
+                  "pt-BR",
+                  "es",
+                  "de",
+                  "zh",
+                  "fr",
+                  "it"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ui Language"
+          },
+          "user_prompt": {
+            "default": "",
+            "maxLength": 400,
+            "title": "User Prompt",
+            "type": "string"
+          }
+        },
+        "title": "ThumbnailIdeasRequest",
+        "type": "object"
+      },
+      "ThumbnailIdeasResponse": {
+        "properties": {
+          "ideas": {
+            "items": {
+              "$ref": "#/components/schemas/ThumbnailIdeaItem"
+            },
+            "title": "Ideas",
+            "type": "array"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "resolved_language": {
+            "title": "Resolved Language",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "resolved_language",
+          "ideas"
+        ],
+        "title": "ThumbnailIdeasResponse",
         "type": "object"
       },
       "ThumbnailPlatformInfo": {
@@ -2414,8 +2687,239 @@
         "title": "ThumbnailPresetsResponse",
         "type": "object"
       },
+      "ThumbnailPreviewRequest": {
+        "properties": {
+          "asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
+          },
+          "backdrop_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backdrop Id"
+          },
+          "badge": {
+            "default": "",
+            "maxLength": 36,
+            "title": "Badge",
+            "type": "string"
+          },
+          "brand_handle": {
+            "default": "",
+            "maxLength": 40,
+            "title": "Brand Handle",
+            "type": "string"
+          },
+          "enhance_frame": {
+            "default": true,
+            "title": "Enhance Frame",
+            "type": "boolean"
+          },
+          "frame_pct": {
+            "default": 0.25,
+            "maximum": 0.95,
+            "minimum": 0.0,
+            "title": "Frame Pct",
+            "type": "number"
+          },
+          "headline": {
+            "default": "",
+            "maxLength": 90,
+            "title": "Headline",
+            "type": "string"
+          },
+          "language": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "en",
+              "pt-BR",
+              "es",
+              "de",
+              "zh",
+              "fr",
+              "it"
+            ],
+            "title": "Language",
+            "type": "string"
+          },
+          "overlay_text": {
+            "default": true,
+            "title": "Overlay Text",
+            "type": "boolean"
+          },
+          "platform": {
+            "default": "youtube",
+            "enum": [
+              "youtube",
+              "shorts_reels",
+              "linkedin_feed",
+              "social_square",
+              "instagram_portrait",
+              "twitch_vod",
+              "x_twitter"
+            ],
+            "title": "Platform",
+            "type": "string"
+          },
+          "scrim_strength": {
+            "default": 1.0,
+            "maximum": 1.6,
+            "minimum": 0.0,
+            "title": "Scrim Strength",
+            "type": "number"
+          },
+          "secondary_asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secondary Asset Id"
+          },
+          "secondary_frame_pct": {
+            "anyOf": [
+              {
+                "maximum": 0.95,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secondary Frame Pct"
+          },
+          "style": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "youtube_bold_impact",
+              "linkedin_editorial",
+              "twitch_neon_hud",
+              "x_minimal_punch",
+              "split_screen_collage",
+              "magazine_cover",
+              "dark_duotone_tech",
+              "clean_photo_first"
+            ],
+            "title": "Style",
+            "type": "string"
+          },
+          "subheadline": {
+            "default": "",
+            "maxLength": 120,
+            "title": "Subheadline",
+            "type": "string"
+          },
+          "text_align": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "left",
+              "center",
+              "right"
+            ],
+            "title": "Text Align",
+            "type": "string"
+          },
+          "text_position": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "bottom",
+              "top",
+              "center"
+            ],
+            "title": "Text Position",
+            "type": "string"
+          },
+          "theme": {
+            "anyOf": [
+              {
+                "enum": [
+                  "cinema_amber",
+                  "neon_gaming",
+                  "code_terminal",
+                  "warm_studio",
+                  "gym_grit",
+                  "react_pop",
+                  "stage_warm",
+                  "bench_crisp"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Theme"
+          },
+          "ui_language": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "en",
+                  "pt-BR",
+                  "es",
+                  "de",
+                  "zh",
+                  "fr",
+                  "it"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ui Language"
+          }
+        },
+        "title": "ThumbnailPreviewRequest",
+        "type": "object"
+      },
       "ThumbnailRegenerateRequest": {
         "properties": {
+          "asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
+          },
+          "backdrop_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backdrop Id"
+          },
           "backend": {
             "default": "auto",
             "enum": [
@@ -2482,6 +2986,43 @@
             "title": "Language",
             "type": "string"
           },
+          "languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "en",
+                    "pt-BR",
+                    "es",
+                    "de",
+                    "zh",
+                    "fr",
+                    "it"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Languages"
+          },
+          "localized_copy": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/ThumbnailCopyPayload"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Localized Copy"
+          },
           "output_dir": {
             "anyOf": [
               {
@@ -2541,6 +3082,24 @@
             "title": "Prompt",
             "type": "string"
           },
+          "scrim_strength": {
+            "default": 1.0,
+            "maximum": 1.6,
+            "minimum": 0.0,
+            "title": "Scrim Strength",
+            "type": "number"
+          },
+          "secondary_asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secondary Asset Id"
+          },
           "secondary_frame_pct": {
             "anyOf": [
               {
@@ -2576,6 +3135,28 @@
             "title": "Subheadline",
             "type": "string"
           },
+          "text_align": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "left",
+              "center",
+              "right"
+            ],
+            "title": "Text Align",
+            "type": "string"
+          },
+          "text_position": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "bottom",
+              "top",
+              "center"
+            ],
+            "title": "Text Position",
+            "type": "string"
+          },
           "theme": {
             "anyOf": [
               {
@@ -2596,6 +3177,27 @@
               }
             ],
             "title": "Theme"
+          },
+          "ui_language": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "en",
+                  "pt-BR",
+                  "es",
+                  "de",
+                  "zh",
+                  "fr",
+                  "it"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ui Language"
           },
           "use_ai_prompt": {
             "default": true,
@@ -2672,6 +3274,11 @@
             "title": "Relpath",
             "type": "string"
           },
+          "resolved_language": {
+            "default": "en",
+            "title": "Resolved Language",
+            "type": "string"
+          },
           "size_bytes": {
             "default": 0,
             "title": "Size Bytes",
@@ -2710,6 +3317,34 @@
           "height"
         ],
         "title": "ThumbnailRegenerateResponse",
+        "type": "object"
+      },
+      "ThumbnailSetPrimaryResponse": {
+        "properties": {
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "relpath": {
+            "title": "Relpath",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "filename",
+          "relpath",
+          "url"
+        ],
+        "title": "ThumbnailSetPrimaryResponse",
         "type": "object"
       },
       "ThumbnailStyleInfo": {
@@ -2758,6 +3393,86 @@
         "title": "ThumbnailThemeInfo",
         "type": "object"
       },
+      "ThumbnailTranslateCopyRequest": {
+        "properties": {
+          "badge": {
+            "default": "",
+            "maxLength": 36,
+            "title": "Badge",
+            "type": "string"
+          },
+          "headline": {
+            "default": "",
+            "maxLength": 90,
+            "title": "Headline",
+            "type": "string"
+          },
+          "source_language": {
+            "enum": [
+              "en",
+              "pt-BR",
+              "es",
+              "de",
+              "zh",
+              "fr",
+              "it"
+            ],
+            "title": "Source Language",
+            "type": "string"
+          },
+          "subheadline": {
+            "default": "",
+            "maxLength": 120,
+            "title": "Subheadline",
+            "type": "string"
+          },
+          "target_languages": {
+            "items": {
+              "enum": [
+                "en",
+                "pt-BR",
+                "es",
+                "de",
+                "zh",
+                "fr",
+                "it"
+              ],
+              "type": "string"
+            },
+            "maxItems": 7,
+            "minItems": 1,
+            "title": "Target Languages",
+            "type": "array"
+          }
+        },
+        "required": [
+          "source_language",
+          "target_languages"
+        ],
+        "title": "ThumbnailTranslateCopyRequest",
+        "type": "object"
+      },
+      "ThumbnailTranslateCopyResponse": {
+        "properties": {
+          "source_language": {
+            "title": "Source Language",
+            "type": "string"
+          },
+          "translations": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ThumbnailCopyPayload"
+            },
+            "title": "Translations",
+            "type": "object"
+          }
+        },
+        "required": [
+          "source_language",
+          "translations"
+        ],
+        "title": "ThumbnailTranslateCopyResponse",
+        "type": "object"
+      },
       "ThumbnailVariantItem": {
         "properties": {
           "badge": {
@@ -2775,6 +3490,11 @@
           "height": {
             "title": "Height",
             "type": "integer"
+          },
+          "language": {
+            "default": "en",
+            "title": "Language",
+            "type": "string"
           },
           "platform": {
             "title": "Platform",
@@ -5380,6 +6100,107 @@
         ]
       }
     },
+    "/api/projects/{project_id}/thumbnail/backdrop": {
+      "post": {
+        "operationId": "generate_thumbnail_backdrop_api_projects__project_id__thumbnail_backdrop_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThumbnailBackdropRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThumbnailBackdropResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Generate Thumbnail Backdrop",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/thumbnail/backdrops/{backdrop_id}": {
+      "get": {
+        "operationId": "serve_thumbnail_backdrop_api_projects__project_id__thumbnail_backdrops__backdrop_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "backdrop_id",
+            "required": true,
+            "schema": {
+              "title": "Backdrop Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Serve Thumbnail Backdrop",
+        "tags": [
+          "export"
+        ]
+      }
+    },
     "/api/projects/{project_id}/thumbnail/candidates": {
       "get": {
         "operationId": "get_thumbnail_candidates_api_projects__project_id__thumbnail_candidates_get",
@@ -5391,6 +6212,22 @@
             "schema": {
               "title": "Project Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "asset_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Asset Id"
             }
           }
         ],
@@ -5471,6 +6308,108 @@
         ]
       }
     },
+    "/api/projects/{project_id}/thumbnail/ideas": {
+      "post": {
+        "operationId": "suggest_thumbnail_ideas_api_projects__project_id__thumbnail_ideas_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThumbnailIdeasRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThumbnailIdeasResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Suggest Thumbnail Ideas",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/thumbnail/preview": {
+      "post": {
+        "operationId": "preview_thumbnail_api_projects__project_id__thumbnail_preview_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThumbnailPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Thumbnail",
+        "tags": [
+          "export"
+        ]
+      }
+    },
     "/api/projects/{project_id}/thumbnail/regenerate": {
       "post": {
         "operationId": "regenerate_thumbnail_api_projects__project_id__thumbnail_regenerate_post",
@@ -5518,6 +6457,58 @@
           }
         },
         "summary": "Regenerate Thumbnail",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/thumbnail/translate-copy": {
+      "post": {
+        "operationId": "translate_thumbnail_copy_route_api_projects__project_id__thumbnail_translate_copy_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThumbnailTranslateCopyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThumbnailTranslateCopyResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Translate Thumbnail Copy Route",
         "tags": [
           "export"
         ]
@@ -5585,6 +6576,73 @@
           }
         },
         "summary": "Delete Project Thumbnail",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/thumbnails/{filename}/set-primary": {
+      "post": {
+        "operationId": "set_primary_thumbnail_api_projects__project_id__thumbnails__filename__set_primary_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "filename",
+            "required": true,
+            "schema": {
+              "title": "Filename",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "output_dir",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Output Dir"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThumbnailSetPrimaryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Primary Thumbnail",
         "tags": [
           "export"
         ]

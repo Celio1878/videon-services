@@ -278,7 +278,19 @@ def create_fake_llm_provider() -> LLMProviderHandle:
         style: str = "auto",
         frame_image_path: Any | None = None,
     ) -> dict[str, Any]:
-        _ = (transcript_text, language, frame_image_path)
+        _ = (transcript_text, frame_image_path)
+        lang_code = normalize_language_code(language) if language and language != "auto" else "en"
+        if lang_code != "en":
+            from app.llm.thumbnail_copy import build_localized_ideas_fallback
+
+            fb = build_localized_ideas_fallback(archetype, project_name, platform, style, lang_code)[0]
+            return {
+                "headline": fb["headline"],
+                "subheadline": fb["subheadline"],
+                "badge": fb["badge"],
+                "visual_prompt": user_prompt.strip() or fb["visual_prompt"],
+                "frame_pct": 0.35,
+            }
         return {
             "headline": f"{project_name} // AI Hook",
             "subheadline": f"{archetype} · {platform} ({style})",
@@ -286,6 +298,45 @@ def create_fake_llm_provider() -> LLMProviderHandle:
             "visual_prompt": user_prompt.strip() or f"Cinematic dark studio backdrop for {archetype}, no text",
             "frame_pct": 0.35,
         }
+
+    async def plan_thumbnail_ideas(
+        *,
+        archetype: str,
+        project_name: str,
+        transcript_text: str,
+        user_prompt: str,
+        language: str,
+        platform: str = "youtube",
+        style: str = "auto",
+        context_hints: str = "",
+        frame_image_path: Any | None = None,
+        count: int = 4,
+    ) -> list[dict[str, Any]]:
+        _ = (transcript_text, user_prompt, frame_image_path)
+        from app.llm.thumbnail_copy import build_localized_ideas_fallback
+
+        return build_localized_ideas_fallback(archetype, project_name, platform, style, language, context_hints)[:count]
+
+    async def translate_thumbnail_copy(
+        *,
+        source_language: str,
+        target_languages: list[str],
+        headline: str,
+        subheadline: str,
+        badge: str,
+    ) -> dict[str, dict[str, str]]:
+        src = normalize_language_code(source_language)
+        out: dict[str, dict[str, str]] = {}
+        for tgt in target_languages:
+            norm = normalize_language_code(tgt)
+            if norm == src:
+                continue
+            out[norm] = {
+                "headline": f"[{norm}] {headline}"[:64],
+                "subheadline": f"[{norm}] {subheadline}"[:96],
+                "badge": f"[{norm}] {badge}"[:26],
+            }
+        return out
 
     async def identify_workout_segments(
         *,
@@ -335,6 +386,8 @@ def create_fake_llm_provider() -> LLMProviderHandle:
         identify_workout_segments=identify_workout_segments,
         unload=unload,
         aclose=aclose,
+        plan_thumbnail_ideas=plan_thumbnail_ideas,
+        translate_thumbnail_copy=translate_thumbnail_copy,
     )
     return handle
 

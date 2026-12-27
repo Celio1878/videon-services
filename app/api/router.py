@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import secrets
@@ -19,6 +18,12 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from PIL import Image as _PILImage
 from sqlmodel import Session, select
 
+from app.api.thumbnail_backdrop_routes import thumbnail_backdrop_router
+from app.api.thumbnail_candidate_routes import thumbnail_candidate_router
+from app.api.thumbnail_copy_routes import thumbnail_copy_router
+from app.api.thumbnail_helpers import has_custom_primary
+from app.api.thumbnail_preview_route import thumbnail_preview_router
+from app.api.thumbnail_regen_route import thumbnail_regen_router
 from app.audio.mastering import AudioMasteringConfig, build_master_audio_filter
 from app.color.grading import ColorGradeConfig, ensure_cube_lut_file
 from app.core.languages import (
@@ -42,16 +47,12 @@ from app.extras.enhancers import (
     run_webcam_matting_stage,
     synthesize_adr_voiceover_stage,
 )
+from app.extras.thumbnail.localization import build_localized_export_thumbnail_copy, resolve_thumbnail_language
 from app.extras.thumbnails import (
     DEFAULT_STYLE_BY_ARCHETYPE,
     DEFAULT_THEME_BY_ARCHETYPE,
-    SOCIAL_PLATFORMS,
-    ThumbnailPlatformId,
     build_thumbnail_presets_payload,
     composite_social_thumbnail,
-    extract_smart_keyframes,
-    regenerate_project_thumbnail,
-    resolve_concrete_style,
     save_thumbnail_image,
 )
 from app.graphics.renderer import (
@@ -108,13 +109,8 @@ from app.models.dto import (
     SyncResultItem,
     ThumbnailBackendInfo,
     ThumbnailBackendsResponse,
-    ThumbnailCandidateItem,
-    ThumbnailCandidatesResponse,
     ThumbnailDeleteResponse,
     ThumbnailPresetsResponse,
-    ThumbnailRegenerateRequest,
-    ThumbnailRegenerateResponse,
-    ThumbnailVariantItem,
     TimelineEditRequest,
     TranslateRequest,
     WorkoutOverlayMeta,
@@ -154,6 +150,11 @@ from app.render.compiler import (
 from app.timeline.edl import _sync_clip_linked_overlays, apply_timeline_edit, redo_revision, undo_revision
 
 router = APIRouter()
+router.include_router(thumbnail_candidate_router)
+router.include_router(thumbnail_copy_router)
+router.include_router(thumbnail_backdrop_router)
+router.include_router(thumbnail_preview_router)
+router.include_router(thumbnail_regen_router)
 
 
 _SUPPORTED_MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".m4v", ".qt", ".webm", ".wav", ".flac", ".m4a", ".mp3"}
@@ -1935,7 +1936,10 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
     else:
         delivery_dir = default_delivery_dir
         if delivery_dir.exists():
+            preserve_thumbs = has_custom_primary(delivery_dir)
             for child in list(delivery_dir.iterdir()):
+                if preserve_thumbs and child.name == "thumbnails" and child.is_dir():
+                    continue
                 if child.is_dir():
                     shutil.rmtree(child)
                 else:
@@ -2346,7 +2350,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 output={"shorts_count": len(shorts)},
             )
 
-        # Thumbnail PNG (upgraded to dynamic style engine over real upright video frame)
+        # Thumbnail PNG: preserve user-crafted primary, else auto-generate localized primary
         backdrop_jpg = await extract_video_frame_for_thumbnail(
             Path(primary_asset.source_path),
             delivery_dir / "thumbnails" / "_frame.jpg",
@@ -2360,16 +2364,31 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
 
             with _PILImage.open(backdrop_jpg) as _raw_b:
                 base_img_obj = _raw_b.convert("RGB")
-        rendered_primary = composite_social_thumbnail(
-            base_img_obj,
-            headline=proj.name,
-            badge=f"VIDEON // {proj.archetype.upper()}",
-            subheadline=f"{'1440p 60fps' if payload.preset == '1440p60' else '1080p 60fps'} Master · Local AI Studio",
-            platform="youtube",
-            style=DEFAULT_STYLE_BY_ARCHETYPE.get(proj.archetype, "youtube_bold_impact"),
-            theme_id=DEFAULT_THEME_BY_ARCHETYPE.get(proj.archetype, "cinema_amber"),
-        )
-        save_thumbnail_image(rendered_primary, delivery_dir / "thumbnails" / "thumb_primary.png", fmt="png")
+        primary_thumb_path = delivery_dir / "thumbnails" / "thumb_primary.png"
+        if not (has_custom_primary(delivery_dir) and primary_thumb_path.is_file()):
+            exp_lang = resolve_thumbnail_language(
+                payload.caption_language,
+                project_primary_language=proj.primary_language,
+                cue_languages=[c.language for c in cues if c.language],
+            )
+            hl, bdg, sub = build_localized_export_thumbnail_copy(
+                project_name=proj.name,
+                archetype=proj.archetype,
+                preset=payload.preset,
+                language=exp_lang,
+                director_meta=director_meta,
+            )
+            rendered_primary = composite_social_thumbnail(
+                base_img_obj,
+                headline=hl,
+                badge=bdg,
+                subheadline=sub,
+                platform="youtube",
+                style=DEFAULT_STYLE_BY_ARCHETYPE.get(proj.archetype, "youtube_bold_impact"),
+                theme_id=DEFAULT_THEME_BY_ARCHETYPE.get(proj.archetype, "cinema_amber"),
+                language=exp_lang,
+            )
+            save_thumbnail_image(rendered_primary, primary_thumb_path, fmt="png")
         if backdrop_jpg and backdrop_jpg.exists():
             backdrop_jpg.unlink()
 
@@ -2463,12 +2482,18 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             await _exec_ffmpeg(build_master_command(loc_spec, caps))
             if not loc_out.exists():
                 loc_out.write_bytes(b"")
-            loc_res_label = "1440p 60fps" if payload.preset == "1440p60" else "1080p 60fps"
+            l_hl, l_bdg, l_sub = build_localized_export_thumbnail_copy(
+                project_name=proj.name,
+                archetype=proj.archetype,
+                preset=payload.preset,
+                language=batch_lang,
+                director_meta=director_meta,
+            )
             loc_thumb_img = composite_social_thumbnail(
                 base_img_obj,
-                headline=proj.name,
-                badge=f"VIDEON // {batch_lang.upper()}",
-                subheadline=f"{loc_res_label} · {get_language_spec(batch_lang).label_native}",
+                headline=l_hl,
+                badge=l_bdg,
+                subheadline=l_sub,
                 platform="youtube",
                 style=DEFAULT_STYLE_BY_ARCHETYPE.get(proj.archetype, "youtube_bold_impact"),
                 theme_id=DEFAULT_THEME_BY_ARCHETYPE.get(proj.archetype, "cinema_amber"),
@@ -2581,66 +2606,6 @@ async def list_thumbnail_presets(request: Request) -> ThumbnailPresetsResponse:
     return ThumbnailPresetsResponse.model_validate(build_thumbnail_presets_payload(request.app.state.settings.hf_home))
 
 
-@router.get(
-    "/api/projects/{project_id}/thumbnail/candidates",
-    response_model=ThumbnailCandidatesResponse,
-    tags=["export"],
-)
-async def get_thumbnail_candidates(project_id: str, request: Request) -> ThumbnailCandidatesResponse:
-    settings = request.app.state.settings
-    runner = request.app.state.media_runner
-    with Session(request.app.state.engine) as session:
-        proj = session.get(Project, project_id)
-        if not proj:
-            raise HTTPException(status_code=404, detail="Project not found")
-        assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
-        video_assets = [a for a in assets if a.role != "bgm"]
-        primary_asset = next(
-            (a for a in video_assets if a.role in ("main", "screen")), video_assets[0] if video_assets else None
-        )
-        if primary_asset is None or not Path(primary_asset.source_path).is_file():
-            return ThumbnailCandidatesResponse(project_id=project_id, candidates=[])
-        src_path = Path(primary_asset.source_path)
-        dur_ms = max(1000, primary_asset.duration_ms)
-        is_hdr = bool(getattr(primary_asset, "is_hdr", False))
-
-    cand_dir = (settings.scratch_dir / "thumb_candidates" / project_id).resolve()
-    candidates = await extract_smart_keyframes(
-        source_path=src_path,
-        duration_ms=dur_ms,
-        out_dir=cand_dir,
-        runner=runner,
-        is_hdr=is_hdr,
-    )
-    items = [
-        ThumbnailCandidateItem(
-            id=c.id,
-            filename=c.filename,
-            frame_pct=c.frame_pct,
-            timestamp_sec=c.timestamp_sec,
-            sharpness_score=c.sharpness_score,
-            exposure_score=c.exposure_score,
-            combined_score=c.combined_score,
-            label=c.label,
-            preview_url=f"/api/projects/{project_id}/thumbnail/candidates/{c.filename}",
-        )
-        for c in candidates
-    ]
-    return ThumbnailCandidatesResponse(project_id=project_id, candidates=items)
-
-
-@router.get("/api/projects/{project_id}/thumbnail/candidates/{filename}", tags=["export"])
-async def serve_thumbnail_candidate(project_id: str, filename: str, request: Request) -> FileResponse:
-    settings = request.app.state.settings
-    if "/" in filename or "\\" in filename or ".." in filename:
-        raise HTTPException(status_code=403, detail="Invalid candidate filename")
-    cand_dir = (settings.scratch_dir / "thumb_candidates" / project_id).resolve()
-    target = (cand_dir / filename).resolve()
-    if not target.is_relative_to(cand_dir) or not target.is_file():
-        raise HTTPException(status_code=404, detail="Thumbnail candidate not found")
-    return FileResponse(path=target, media_type="image/jpeg")
-
-
 def _update_manifest_entries(delivery_dir: Path, updated_files: list[Path]) -> None:
     manifest_path = delivery_dir / "manifest.sha256.json"
     manifest_data: dict[str, Any] = {"artifacts": {}}
@@ -2664,315 +2629,6 @@ def _update_manifest_entries(delivery_dir: Path, updated_files: list[Path]) -> N
             "size_bytes": fp.stat().st_size,
         }
     manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
-
-
-@router.post(
-    "/api/projects/{project_id}/thumbnail/regenerate",
-    response_model=ThumbnailRegenerateResponse,
-    tags=["export"],
-)
-async def regenerate_thumbnail(
-    project_id: str,
-    payload: ThumbnailRegenerateRequest,
-    request: Request,
-) -> ThumbnailRegenerateResponse:
-    settings = request.app.state.settings
-    vram = request.app.state.vram_manager
-    runner = request.app.state.media_runner
-    llm_provider = request.app.state.llm_provider
-    queue = request.app.state.job_queue
-
-    with Session(request.app.state.engine) as session:
-        proj = session.get(Project, project_id)
-        if not proj:
-            raise HTTPException(status_code=404, detail="Project not found")
-        assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
-        video_assets = [a for a in assets if a.role != "bgm"]
-        primary_asset = next(
-            (a for a in video_assets if a.role in ("main", "screen")), video_assets[0] if video_assets else None
-        )
-        cues = list(session.exec(select(CaptionCue).where(CaptionCue.project_id == project_id)).all())
-        delivery_dir = _resolve_project_delivery_dir(session, settings, project_id, payload.output_dir)
-        session.expunge_all()
-
-    thumbs_dir = delivery_dir / "thumbnails"
-    thumbs_dir.mkdir(parents=True, exist_ok=True)
-
-    # Prefer rendered master for frame extraction if it exists, else primary source video
-    frame_source: Path | None = None
-    frame_dur_sec = 4.0
-    frame_is_hdr = False
-    for candidate_name in ("longform_1440p60.mp4", "longform_1080p60.mp4"):
-        cand = delivery_dir / candidate_name
-        if cand.is_file() and cand.stat().st_size > 1000:
-            frame_source = cand
-            break
-    if frame_source is None and primary_asset is not None:
-        src_p = Path(primary_asset.source_path)
-        if src_p.is_file():
-            frame_source = src_p
-            frame_dur_sec = max(1.0, primary_asset.duration_ms / 1000.0)
-            frame_is_hdr = bool(getattr(primary_asset, "is_hdr", False))
-    elif primary_asset is not None and primary_asset.duration_ms > 0:
-        frame_dur_sec = max(1.0, primary_asset.duration_ms / 1000.0)
-
-    requested_platforms: list[ThumbnailPlatformId] = (
-        list(dict.fromkeys(payload.platforms)) if payload.platforms else [payload.platform]
-    )
-    primary_platform: ThumbnailPlatformId = "youtube" if "youtube" in requested_platforms else requested_platforms[0]
-    primary_style = resolve_concrete_style(payload.style, platform=primary_platform, archetype=proj.archetype)
-    primary_plat_spec = SOCIAL_PLATFORMS.get(primary_platform, SOCIAL_PLATFORMS["youtube"])
-    transcript_snippet = " ".join(c.text for c in cues[:8])
-    preset_label = "1440p 60fps" if proj.target_resolution == "1440p60" else "1080p 60fps"
-    ext = payload.format
-
-    job = queue.create_job(project_id, "thumbnail")
-
-    async def _finalize_thumb_job(
-        status: str,
-        stage: str,
-        progress: float,
-        *,
-        result: dict[str, Any] | None = None,
-        error_message: str | None = None,
-    ) -> None:
-        with Session(request.app.state.engine) as session:
-            jrow = session.get(RenderJob, job.id)
-            if jrow is not None:
-                jrow.status = status
-                jrow.current_stage = stage
-                jrow.progress_pct = progress
-                if result is not None:
-                    jrow.result_json = json.dumps(result)
-                if error_message is not None:
-                    jrow.error_message = error_message
-                jrow.updated_at = datetime.now(tz=UTC)
-                session.add(jrow)
-                session.commit()
-        event: dict[str, Any] = {
-            "job_id": job.id,
-            "project_id": project_id,
-            "job_type": "thumbnail",
-            "stage": stage,
-            "phase": "completed",
-            "progress_pct": progress,
-            "status": status,
-        }
-        if error_message is not None:
-            event["error"] = error_message
-        await request.app.state.job_bus.publish(event)
-
-    backdrop_jpg: Path | None = None
-    secondary_jpg: Path | None = None
-    generated_items: list[ThumbnailVariantItem] = []
-    files_to_hash: list[Path] = []
-    primary_res = None
-
-    try:
-        # Stage 1: extract video frame(s)
-        await queue.start_stage(job.id, stage_name="thumb_frames", progress_pct=15.0, vram_used_gb=0.0)
-        if frame_source is not None:
-            backdrop_jpg = await extract_video_frame_for_thumbnail(
-                frame_source,
-                thumbs_dir / "_frame.jpg",
-                runner,
-                timestamp_sec=max(0.1, frame_dur_sec * payload.frame_pct),
-                is_hdr=frame_is_hdr,
-            )
-            if payload.secondary_frame_pct is not None:
-                secondary_jpg = await extract_video_frame_for_thumbnail(
-                    frame_source,
-                    thumbs_dir / "_frame_b.jpg",
-                    runner,
-                    timestamp_sec=max(0.1, frame_dur_sec * payload.secondary_frame_pct),
-                    is_hdr=frame_is_hdr,
-                )
-        if queue.is_cancelled(job.id):
-            raise JobCancelledError()
-
-        # Stage 2: run Ollama copywriting ONCE per request and share across all platforms in a Social Pack
-        shared_concept: dict[str, Any] | None = None
-        if payload.use_ai_prompt:
-            await queue.start_stage(job.id, stage_name="thumb_ai_copy", progress_pct=35.0, vram_used_gb=5.8)
-            async with vram.stage("ollama_thumb_concept", estimated_vram_gb=5.8, unload_cb=llm_provider.unload):
-                shared_concept = await llm_provider.plan_thumbnail(
-                    archetype=proj.archetype,
-                    project_name=proj.name,
-                    transcript_text=transcript_snippet,
-                    user_prompt=payload.prompt,
-                    language=payload.language or "auto",
-                    platform=primary_platform,
-                    style=primary_style,
-                    frame_image_path=backdrop_jpg,
-                )
-        if queue.is_cancelled(job.id):
-            raise JobCancelledError()
-
-        # Stage 3: generate at most 1 landscape + 1 portrait Diffusers backdrop when explicitly requested
-        resolved_backend = "video_frame" if payload.backend == "auto" else payload.backend
-        shared_backdrops: dict[str, _PILImage.Image] = {}
-        shared_backend_used: str = resolved_backend
-        shared_fallback_reason: str | None = None
-
-        if resolved_backend in ("sana_sprint", "flux_schnell_nf4"):
-            try:
-                backends = thumb_mod.detect_thumbnail_backends(settings.hf_home)
-            except TypeError:
-                backends = thumb_mod.detect_thumbnail_backends()
-            if backends[resolved_backend]["available"]:
-                est_vram = 3.5 if resolved_backend == "sana_sprint" else 6.2
-                shared_prompt = payload.prompt.strip() or (
-                    str(shared_concept["visual_prompt"])[:360]
-                    if shared_concept and shared_concept.get("visual_prompt")
-                    else (
-                        f"Cinematic {primary_plat_spec.label} thumbnail background for "
-                        f"{proj.archetype} ({primary_style}), dramatic lighting"
-                    )
-                )
-                needed_orientations: list[str] = []
-                for plat_id in requested_platforms:
-                    ps = SOCIAL_PLATFORMS.get(plat_id, SOCIAL_PLATFORMS["youtube"])
-                    orient = "landscape" if ps.width >= ps.height else "portrait"
-                    if orient not in needed_orientations:
-                        needed_orientations.append(orient)
-
-                await queue.start_stage(
-                    job.id,
-                    stage_name="thumb_diffusers",
-                    progress_pct=65.0,
-                    vram_used_gb=est_vram,
-                )
-                for orient in needed_orientations:
-                    if queue.is_cancelled(job.id):
-                        raise JobCancelledError()
-                    diff_w, diff_h = (1024, 576) if orient == "landscape" else (576, 1024)
-                    async with vram.stage(f"diffusers_{resolved_backend}", estimated_vram_gb=est_vram):
-                        shared_backdrops[orient] = await asyncio.to_thread(
-                            thumb_mod._run_diffusers_thumbnail_sync,
-                            backend=resolved_backend,
-                            prompt=shared_prompt,
-                            hf_home=settings.hf_home,
-                            width=diff_w,
-                            height=diff_h,
-                        )
-            else:
-                shared_backend_used = "video_frame_fallback"
-                shared_fallback_reason = (
-                    f"Optional [ai] packages (torch/diffusers) not installed for {resolved_backend}; "
-                    "using video frame + art engine fallback."
-                )
-
-        if queue.is_cancelled(job.id):
-            raise JobCancelledError()
-
-        # Stage 4: composite all requested platforms in memory (~50ms each)
-        await queue.start_stage(job.id, stage_name="thumb_composite", progress_pct=90.0, vram_used_gb=0.0)
-        for plat_id in requested_platforms:
-            ps = SOCIAL_PLATFORMS.get(plat_id, SOCIAL_PLATFORMS["youtube"])
-            orient = "landscape" if ps.width >= ps.height else "portrait"
-            concrete_style = resolve_concrete_style(payload.style, platform=plat_id, archetype=proj.archetype)
-            out_file = thumbs_dir / f"thumb_{plat_id}_{concrete_style}.{ext}"
-            gen_res = await regenerate_project_thumbnail(
-                vram=vram,
-                llm_provider=llm_provider,
-                settings=settings,
-                archetype=proj.archetype,
-                project_name=proj.name,
-                preset_label=preset_label,
-                transcript_text=transcript_snippet,
-                out_path=out_file,
-                platform=plat_id,
-                style=concrete_style,
-                output_format=payload.format,
-                backend=payload.backend,
-                user_prompt=payload.prompt,
-                user_headline=payload.headline,
-                user_subheadline=payload.subheadline,
-                user_badge=payload.badge,
-                brand_handle=payload.brand_handle,
-                theme_id=payload.theme,
-                frame_pct=payload.frame_pct,
-                enhance_frame=payload.enhance_frame,
-                overlay_text=payload.overlay_text,
-                use_ai_prompt=payload.use_ai_prompt,
-                backdrop_image_path=backdrop_jpg,
-                secondary_image_path=secondary_jpg,
-                language=payload.language,
-                precomputed_concept=shared_concept,
-                precomputed_base_img=shared_backdrops.get(orient),
-                precomputed_backend_used=shared_backend_used,
-                precomputed_fallback_reason=shared_fallback_reason,
-            )
-            rel = f"thumbnails/{out_file.name}"
-            generated_items.append(
-                ThumbnailVariantItem(
-                    platform=gen_res.platform,
-                    style_used=gen_res.style_used,
-                    format=gen_res.format,
-                    relpath=rel,
-                    url=f"/api/projects/{project_id}/exports/{rel}",
-                    width=gen_res.width,
-                    height=gen_res.height,
-                    size_bytes=gen_res.size_bytes,
-                    headline=gen_res.headline,
-                    subheadline=gen_res.subheadline,
-                    badge=gen_res.badge,
-                )
-            )
-            files_to_hash.append(out_file)
-            if primary_res is None or plat_id == "youtube":
-                primary_res = gen_res
-                # Keep thumb_primary.png refreshed for backward compatibility on YouTube or single renders
-                if plat_id == "youtube" or len(requested_platforms) == 1:
-                    compat_png = thumbs_dir / "thumb_primary.png"
-                    if out_file != compat_png:
-                        with _PILImage.open(out_file) as _saved_im:
-                            save_thumbnail_image(_saved_im, compat_png, fmt="png")
-                        files_to_hash.append(compat_png)
-
-        _update_manifest_entries(delivery_dir, files_to_hash)
-        assert primary_res is not None
-        primary_item = next(
-            (it for it in generated_items if it.platform == primary_res.platform),
-            generated_items[0],
-        )
-        await _finalize_thumb_job(
-            "completed",
-            "done",
-            100.0,
-            result={"count": len(generated_items), "backend_used": primary_res.backend_used},
-        )
-    except JobCancelledError:
-        await _finalize_thumb_job("cancelled", "cancelled", 0.0, error_message="Thumbnail generation cancelled")
-        raise HTTPException(status_code=409, detail="Thumbnail generation cancelled") from None
-    except Exception as exc:  # noqa: BLE001
-        await _finalize_thumb_job("failed", "failed", 0.0, error_message=str(exc))
-        raise
-    finally:
-        for tmp_f in (backdrop_jpg, secondary_jpg):
-            if tmp_f is not None and tmp_f.exists():
-                tmp_f.unlink()
-
-    return ThumbnailRegenerateResponse(
-        project_id=project_id,
-        relpath=primary_item.relpath,
-        url=primary_item.url,
-        delivery_dir=str(delivery_dir),
-        platform=primary_res.platform,
-        style_used=primary_res.style_used,
-        format=primary_res.format,
-        size_bytes=primary_res.size_bytes,
-        backend_requested=primary_res.backend_requested,
-        backend_used=primary_res.backend_used,
-        fallback_reason=primary_res.fallback_reason,
-        headline=primary_res.headline,
-        subheadline=primary_res.subheadline,
-        badge=primary_res.badge,
-        prompt_used=primary_res.prompt_used,
-        width=primary_res.width,
-        height=primary_res.height,
-        items=generated_items,
-    )
 
 
 def _unlink_scratch_if_confined(raw_path: str | None, scratch_root: Path) -> bool:
@@ -3079,7 +2735,7 @@ async def delete_project(
         if _unlink_scratch_if_confined(raw_p, scratch_root):
             deleted_scratch_files += 1
 
-    for sub_cache in ("thumb_candidates", "clip_thumbs"):
+    for sub_cache in ("thumb_candidates", "thumb_backdrops", "thumb_frames", "clip_thumbs"):
         cache_sub_dir = (scratch_root / sub_cache / project_id).resolve()
         if cache_sub_dir.is_relative_to(scratch_root) and cache_sub_dir.is_dir():
             deleted_scratch_files += sum(1 for f in cache_sub_dir.rglob("*") if f.is_file())
