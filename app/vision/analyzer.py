@@ -12,7 +12,125 @@ from typing import Any, Protocol
 import numpy as np
 import numpy.typing as npt
 
+from app.core.languages import sanitize_workout_exercise_stem
 from app.ingest.runner import MediaRunner
+
+
+@dataclass(frozen=True)
+class WorkoutVisionTuning:
+    min_set_ms: int = 3500
+    merge_gap_ms: int = 6000
+    spread_factor: float = 0.35
+
+
+WORKOUT_TUNING_PRESETS: dict[str, WorkoutVisionTuning] = {
+    "standard": WorkoutVisionTuning(min_set_ms=3500, merge_gap_ms=6000, spread_factor=0.35),
+    "explosive_1rm": WorkoutVisionTuning(min_set_ms=1800, merge_gap_ms=4500, spread_factor=0.25),
+    "isometric_slow": WorkoutVisionTuning(min_set_ms=4500, merge_gap_ms=10000, spread_factor=0.18),
+}
+
+
+def resolve_workout_tuning(preset: str = "standard") -> WorkoutVisionTuning:
+    return WORKOUT_TUNING_PRESETS.get(preset, WORKOUT_TUNING_PRESETS["standard"])
+
+
+def _matches_phase(
+    tokens: set[str],
+    norm: str,
+    *,
+    exact: tuple[str, ...] = (),
+    prefixes: tuple[str, ...] = (),
+    phrases: tuple[str, ...] = (),
+) -> bool:
+    if any(t in exact for t in tokens):
+        return True
+    if any(any(t.startswith(p) for t in tokens) for p in prefixes):
+        return True
+    padded = f" {norm} "
+    return any(f" {ph} " in padded for ph in phrases)
+
+
+def classify_workout_segment_heuristic(
+    *,
+    index: int,
+    total_segments: int,
+    duration_ms: int,
+    peak_energy: float,
+    max_session_energy: float,
+    median_session_energy: float,
+    source_stem: str,
+    language: str = "en",
+) -> dict[str, Any]:
+    """Deterministic 0-LLM classifier for workout segments (phase + sanitized exercise label)."""
+    low_stem = (source_stem or "").lower()
+    raw_tokens = re.findall(r"[a-z0-9]+", low_stem)
+    tokens = set(raw_tokens)
+    norm = " ".join(raw_tokens)
+    phase = "working_set"
+    confidence = 0.72
+
+    if _matches_phase(
+        tokens,
+        norm,
+        exact=("foam", "yoga"),
+        prefixes=("stretch", "mobil", "along"),
+        phrases=("hip opener", "band pull"),
+    ):
+        phase = "stretching"
+        confidence = 0.90
+    elif _matches_phase(
+        tokens,
+        norm,
+        exact=("prep", "feeder"),
+        prefixes=("warm", "aquec"),
+        phrases=("empty bar", "barbell warmup", "warm up"),
+    ):
+        phase = "warmup"
+        confidence = 0.88
+    elif _matches_phase(
+        tokens,
+        norm,
+        exact=("cool", "volta", "recovery", "decompression"),
+        prefixes=("cooldown", "desaquec"),
+        phrases=("cool down",),
+    ):
+        phase = "cooldown"
+        confidence = 0.88
+    elif _matches_phase(
+        tokens,
+        norm,
+        exact=("setup", "plate", "plates", "load", "loading", "rest", "walk", "camera"),
+        prefixes=("preparo", "descanso"),
+        phrases=("plate load", "walk in", "walk out"),
+    ):
+        phase = "setup_rest"
+        confidence = 0.84
+    elif _matches_phase(
+        tokens,
+        norm,
+        exact=("pr", "1rm", "max", "record", "recorde"),
+        phrases=("heavy single", "personal record"),
+    ):
+        phase = "pr_set"
+        confidence = 0.86
+    elif total_segments >= 2 and max_session_energy > 0.0:
+        if median_session_energy > 0.0 and peak_energy < 0.22 * median_session_energy and duration_ms < 10_000:
+            phase = "setup_rest"
+            confidence = 0.68
+        elif total_segments >= 3 and index == 0 and peak_energy < 0.58 * max_session_energy and duration_ms >= 8_000:
+            phase = "stretching" if peak_energy < 0.42 * max_session_energy else "warmup"
+            confidence = 0.64
+        elif total_segments >= 3 and index == 1 and peak_energy < 0.62 * max_session_energy and duration_ms >= 6_000:
+            phase = "warmup"
+            confidence = 0.62
+
+    exercise = sanitize_workout_exercise_stem(source_stem, phase=phase, language=language)
+    return {
+        "phase": phase,
+        "exercise": exercise,
+        "confidence": confidence,
+        "ai_source": "heuristic",
+    }
 
 
 @dataclass(frozen=True)
@@ -76,6 +194,7 @@ def detect_active_sets_from_energy(
     *,
     min_set_ms: int = 3500,
     merge_gap_ms: int = 6000,
+    spread_factor: float = 0.35,
 ) -> list[ActiveSetWindow]:
     """Separate sustained lifting sets from static walk-in, rest gaps, and walk-out dead time."""
     dur = max(1000, duration_ms)
@@ -123,7 +242,7 @@ def detect_active_sets_from_energy(
             )
         ]
 
-    thresh = max(p25 + 0.35 * spread, float(np.mean(smooth)) * 0.85)
+    thresh = max(p25 + spread_factor * spread, float(np.mean(smooth)) * 0.85)
     raw_spans: list[tuple[int, int]] = []
     in_set = False
     seg_start = 0
@@ -282,7 +401,13 @@ def choose_pip_corner(roi_x: float, roi_y: float) -> str:
 
 
 class VisionAnalyzer(Protocol):
-    async def analyze(self, media_path: str, *, archetype: str) -> VisionAnalysisResult: ...
+    async def analyze(
+        self,
+        media_path: str,
+        *,
+        archetype: str,
+        workout_preset: str = "standard",
+    ) -> VisionAnalysisResult: ...
     async def unload(self) -> None: ...
 
 
@@ -316,6 +441,7 @@ async def ffmpeg_gym_motion_fallback(
     runner: MediaRunner | None,
     *,
     archetype: str = "gym-workout",
+    workout_preset: str = "standard",
 ) -> VisionAnalysisResult:
     """Zero-extra fallback extracting 1fps grayscale frames via FFmpeg for motion/set/performance detection."""
     if runner is None or not runner.capabilities().ffmpeg_available:
@@ -356,7 +482,14 @@ async def ffmpeg_gym_motion_fallback(
     elif archetype == "maintenance":
         active_sets = detect_active_sets_from_energy(samples, duration_ms, min_set_ms=4000, merge_gap_ms=4000)
     else:
-        active_sets = detect_active_sets_from_energy(samples, duration_ms)
+        tuning = resolve_workout_tuning(workout_preset)
+        active_sets = detect_active_sets_from_energy(
+            samples,
+            duration_ms,
+            min_set_ms=tuning.min_set_ms,
+            merge_gap_ms=tuning.merge_gap_ms,
+            spread_factor=tuning.spread_factor,
+        )
     motion_peaks = [int((w_s.start_ms + w_s.end_ms) // 2) for w_s in active_sets]
     return VisionAnalysisResult(
         shot_boundaries_ms=[0, *[w_s.start_ms for w_s in active_sets if w_s.start_ms > 0]],
@@ -393,7 +526,13 @@ class OpenCVVisionAnalyzer:
         ]
         return next((p for p in candidates if p.is_file()), None)
 
-    def _analyze_sync(self, media_path: str, *, archetype: str) -> VisionAnalysisResult:
+    def _analyze_sync(
+        self,
+        media_path: str,
+        *,
+        archetype: str,
+        workout_preset: str = "standard",
+    ) -> VisionAnalysisResult:
         import cv2
 
         cap = cv2.VideoCapture(media_path)
@@ -531,7 +670,14 @@ class OpenCVVisionAnalyzer:
 
         active_sets: list[ActiveSetWindow] = []
         if archetype == "gym-workout":
-            active_sets = detect_active_sets_from_energy(motion_samples, duration_ms)
+            tuning = resolve_workout_tuning(workout_preset)
+            active_sets = detect_active_sets_from_energy(
+                motion_samples,
+                duration_ms,
+                min_set_ms=tuning.min_set_ms,
+                merge_gap_ms=tuning.merge_gap_ms,
+                spread_factor=tuning.spread_factor,
+            )
             if active_sets:
                 motion_peaks_ms = [int((w_s.start_ms + w_s.end_ms) // 2) for w_s in active_sets]
             if len(raw_faces) < 3 and motion_track:
@@ -580,15 +726,31 @@ class OpenCVVisionAnalyzer:
             active_sets=active_sets,
         )
 
-    async def analyze(self, media_path: str, *, archetype: str) -> VisionAnalysisResult:
+    async def analyze(
+        self,
+        media_path: str,
+        *,
+        archetype: str,
+        workout_preset: str = "standard",
+    ) -> VisionAnalysisResult:
         try:
             import cv2  # noqa: F401
         except ImportError:
             if archetype in ("gym-workout", "maintenance", "music"):
-                return await ffmpeg_gym_motion_fallback(media_path, self._runner, archetype=archetype)
+                return await ffmpeg_gym_motion_fallback(
+                    media_path,
+                    self._runner,
+                    archetype=archetype,
+                    workout_preset=workout_preset,
+                )
             return await ffmpeg_scdet_fallback(media_path, self._runner)
 
-        return await asyncio.to_thread(self._analyze_sync, media_path, archetype=archetype)
+        return await asyncio.to_thread(
+            self._analyze_sync,
+            media_path,
+            archetype=archetype,
+            workout_preset=workout_preset,
+        )
 
     async def unload(self) -> None:
         return None

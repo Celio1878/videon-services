@@ -38,6 +38,36 @@ def resolve_cue_text(cue: CaptionCue, language: str) -> str:
     return cue.text
 
 
+_WORKOUT_PHASE_ACCENTS: dict[str, tuple[str, tuple[int, int, int, int]]] = {
+    "stretching": ("#22D3EE", (34, 211, 238, 255)),
+    "warmup": ("#EAB308", (234, 179, 8, 255)),
+    "working_set": ("#F97316", (249, 115, 22, 255)),
+    "pr_set": ("#F43F5E", (244, 63, 94, 255)),
+    "cooldown": ("#10B981", (16, 185, 129, 255)),
+    "setup_rest": ("#94A3B8", (148, 163, 184, 255)),
+}
+
+
+def format_workout_overlay_body(workout: dict[str, object], fallback_body: str = "") -> str:
+    """Format structured workout metadata into a clean readable body string."""
+    exercise = str(workout.get("exercise") or "").strip()
+    weight = str(workout.get("weight") or "").strip()
+    reps = str(workout.get("reps") or "").strip()
+    rpe = str(workout.get("rpe") or "").strip()
+    parts: list[str] = []
+    if exercise:
+        parts.append(exercise)
+    load_rep = " × ".join(x for x in (weight, reps) if x)
+    if load_rep:
+        parts.append(load_rep)
+    if rpe:
+        rpe_label = rpe if rpe.upper().startswith("RPE") else f"RPE {rpe}"
+        parts.append(rpe_label)
+    if parts:
+        return " · ".join(parts)
+    return fallback_body
+
+
 def resolve_overlay_text(overlay: OverlayElement, language: str | None = None) -> tuple[str, str]:
     """Resolve `(title, body)` for an overlay card, honoring `translations_json[language]` when present."""
     payload = json.loads(overlay.payload_json or "{}")
@@ -247,7 +277,155 @@ def render_overlay_card_assets(
     svg_path = out_dir / f"{overlay.id}{lang_suffix}.svg"
     png_path = out_dir / f"{overlay.id}{lang_suffix}.png"
 
+    payload = json.loads(overlay.payload_json or "{}")
+    workout_meta = (
+        payload.get("workout") if isinstance(payload, dict) and isinstance(payload.get("workout"), dict) else None
+    )
     scale = canvas_height / 1440.0
+    eff_lang = language if (language and language != "auto") else "en"
+
+    if workout_meta is not None:
+        phase = str(workout_meta.get("phase") or "working_set")
+        accent_hex, accent_rgba = _WORKOUT_PHASE_ACCENTS.get(phase, _WORKOUT_PHASE_ACCENTS["working_set"])
+        is_pr = bool(workout_meta.get("is_pr")) or phase == "pr_set"
+        exercise = str(workout_meta.get("exercise") or "").strip() or body or title_text
+        weight = str(workout_meta.get("weight") or "").strip()
+        reps = str(workout_meta.get("reps") or "").strip()
+        rpe = str(workout_meta.get("rpe") or "").strip()
+
+        chips: list[str] = []
+        if weight:
+            chips.append(weight)
+        if reps:
+            chips.append(f"× {reps}" if weight else f"{reps} reps")
+        if rpe:
+            chips.append(rpe if rpe.upper().startswith("RPE") else f"RPE {rpe}")
+
+        x0 = max(24, int(round(72 * scale)))
+        box_w = max(380, int(round(980 * scale)))
+        box_h = max(112, int(round((220 if chips else 172) * scale)))
+        y0 = max(20, canvas_height - int(round((300 if chips else 255) * scale)))
+        radius = max(10, int(round(18 * scale)))
+        bar_w = max(6, int(round(12 * scale)))
+        pad_x = max(20, int(round(36 * scale)))
+        text_x = x0 + bar_w + pad_x
+        kicker_size = max(13, int(round(24 * scale)))
+        head_size = max(20, int(round(44 * scale)))
+        chip_size = max(13, int(round(22 * scale)))
+
+        safe_ex = html.escape(exercise[:64])
+        safe_kicker = html.escape(title_text[:40])
+        pr_svg = (
+            f'  <rect x="{text_x + max(120, int(round(len(title_text[:24]) * kicker_size * 0.72 + 44 * scale)))}" '
+            f'y="{y0 + int(round(24 * scale))}" width="{int(round(78 * scale))}" height="{int(round(38 * scale))}" '
+            f'rx="{int(round(10 * scale))}" fill="#F43F5E"/>\n'
+            f'  <text x="{text_x + max(120, int(round(len(title_text[:24]) * kicker_size * 0.72 + 64 * scale)))}" '
+            f'y="{y0 + int(round(51 * scale))}" fill="#FFFFFF" font-size="{kicker_size}" font-weight="bold">PR</text>\n'
+            if is_pr
+            else ""
+        )
+        chip_svg = (
+            f'  <text x="{text_x}" y="{y0 + box_h - int(round(28 * scale))}" fill="#E2E8F0" '
+            f'font-size="{chip_size}" font-family="Noto Sans CJK SC, monospace">'
+            f"{html.escape('  •  '.join(chips))}</text>\n"
+            if chips
+            else ""
+        )
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{canvas_width}" height="{canvas_height}" '
+            f'viewBox="0 0 {canvas_width} {canvas_height}">\n'
+            f'  <rect x="{x0}" y="{y0}" width="{box_w}" height="{box_h}" rx="{radius}" '
+            f'fill="#090B12" fill-opacity="0.92" stroke="{accent_hex}" '
+            f'stroke-width="{max(2, int(round(3 * scale)))}"/>\n'
+            f'  <rect x="{x0}" y="{y0}" width="{bar_w}" height="{box_h}" rx="{radius // 2}" fill="{accent_hex}"/>\n'
+            f'  <text x="{text_x}" y="{y0 + int(round(51 * scale))}" fill="{accent_hex}" font-size="{kicker_size}" '
+            f'font-family="Noto Sans CJK SC, sans-serif" font-weight="bold">{safe_kicker}</text>\n'
+            f"{pr_svg}"
+            f'  <text x="{text_x}" y="{y0 + int(round(122 * scale))}" fill="#FFFFFF" font-size="{head_size}" '
+            f'font-family="Noto Sans CJK SC, sans-serif" font-weight="bold">{safe_ex}</text>\n'
+            f"{chip_svg}"
+            f"</svg>\n"
+        )
+        svg_path.write_text(svg, encoding="utf-8")
+
+        img = Image.new("RGBA", (canvas_width, canvas_height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        kicker_font = _load_overlay_font(kicker_size, text=title_text, language=eff_lang)
+        head_font = _load_overlay_font(head_size, text=exercise, language=eff_lang)
+        chip_font = _load_overlay_font(chip_size, text=" ".join(chips), language=eff_lang)
+
+        draw.rounded_rectangle(
+            [x0, y0, x0 + box_w, y0 + box_h],
+            radius=radius,
+            fill=(9, 11, 18, 232),
+            outline=accent_rgba,
+            width=max(2, int(round(3 * scale))),
+        )
+        draw.rounded_rectangle([x0, y0, x0 + bar_w, y0 + box_h], radius=max(4, radius // 2), fill=accent_rgba)
+
+        pill_y = y0 + max(12, int(round(24 * scale)))
+        pill_h = max(24, int(round(38 * scale)))
+        k_bbox = draw.textbbox((0, 0), title_text[:32], font=kicker_font)
+        k_w = max(60, int(k_bbox[2] - k_bbox[0]) + max(18, int(round(30 * scale))))
+        draw.rounded_rectangle(
+            [text_x, pill_y, text_x + k_w, pill_y + pill_h],
+            radius=max(6, int(round(10 * scale))),
+            fill=(accent_rgba[0], accent_rgba[1], accent_rgba[2], 45),
+            outline=accent_rgba,
+            width=max(1, int(round(2 * scale))),
+        )
+        draw.text(
+            (text_x + max(9, int(round(15 * scale))), pill_y + max(3, int(round(5 * scale)))),
+            title_text[:32],
+            fill=accent_rgba,
+            font=kicker_font,
+        )
+        if is_pr:
+            pr_x = text_x + k_w + max(8, int(round(14 * scale)))
+            pr_w = max(46, int(round(74 * scale)))
+            draw.rounded_rectangle(
+                [pr_x, pill_y, pr_x + pr_w, pill_y + pill_h],
+                radius=max(6, int(round(10 * scale))),
+                fill=(244, 63, 94, 255),
+            )
+            draw.text(
+                (pr_x + max(10, int(round(16 * scale))), pill_y + max(3, int(round(5 * scale)))),
+                "PR",
+                fill=(255, 255, 255, 255),
+                font=kicker_font,
+            )
+
+        draw.text(
+            (text_x, pill_y + pill_h + max(10, int(round(18 * scale)))),
+            exercise[:64],
+            fill=(255, 255, 255, 255),
+            font=head_font,
+        )
+        if chips:
+            chip_y = y0 + box_h - max(30, int(round(52 * scale)))
+            cx_cur = text_x
+            for ch in chips:
+                c_bbox = draw.textbbox((0, 0), ch, font=chip_font)
+                c_w = max(44, int(c_bbox[2] - c_bbox[0]) + max(16, int(round(26 * scale))))
+                c_h = max(24, int(round(36 * scale)))
+                draw.rounded_rectangle(
+                    [cx_cur, chip_y, cx_cur + c_w, chip_y + c_h],
+                    radius=max(6, int(round(8 * scale))),
+                    fill=(30, 41, 59, 230),
+                    outline=(71, 85, 105, 255),
+                    width=1,
+                )
+                draw.text(
+                    (cx_cur + max(8, int(round(13 * scale))), chip_y + max(3, int(round(5 * scale)))),
+                    ch,
+                    fill=(226, 232, 240, 255),
+                    font=chip_font,
+                )
+                cx_cur += c_w + max(8, int(round(14 * scale)))
+
+        img.save(png_path, format="PNG")
+        return svg_path, png_path
+
     x0 = max(24, int(round(80 * scale)))
     box_w = max(360, int(round(920 * scale)))
     box_h = max(90, int(round(170 * scale)))

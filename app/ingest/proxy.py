@@ -73,6 +73,20 @@ class ScratchCacheManager:
             total -= entry.size_bytes
             session.delete(entry)
             evicted += 1
+        # Also evict oldest pre-scan browse thumbnails if still over quota
+        browse_dir = (self.scratch_dir / "browse_thumbs").resolve()
+        if total > limit and browse_dir.is_dir():
+            thumbs = sorted(
+                (t for t in browse_dir.iterdir() if t.is_file()),
+                key=lambda t: t.stat().st_mtime,
+            )
+            for t_path in thumbs:
+                if total <= limit:
+                    break
+                sz = t_path.stat().st_size
+                t_path.unlink(missing_ok=True)
+                total -= sz
+                evicted += 1
         session.commit()
         return evicted
 

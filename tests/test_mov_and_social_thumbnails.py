@@ -348,13 +348,7 @@ def test_thumbnail_auto_defaults_fast_pack_reuses_ai_and_job_finalizes(
     # 1. Cache detection accurately tracks snapshot completeness without importing torch
     empty_hf = tmp_path / "hf_empty"
     assert thumb_mod.is_diffusers_model_cached("sana_sprint", empty_hf) is False
-    snap = (
-        empty_hf
-        / "hub"
-        / "models--Efficient-Large-Model--Sana_Sprint_0.6B_1024px_diffusers"
-        / "snapshots"
-        / "rev1"
-    )
+    snap = empty_hf / "hub" / "models--Efficient-Large-Model--Sana_Sprint_0.6B_1024px_diffusers" / "snapshots" / "rev1"
     (snap / "transformer").mkdir(parents=True)
     (snap / "vae").mkdir(parents=True)
     (snap / "model_index.json").write_text("{}", encoding="utf-8")
@@ -455,9 +449,7 @@ def test_thumbnail_auto_defaults_fast_pack_reuses_ai_and_job_finalizes(
     # 5. RenderJob(job_type="thumbnail") is finalized as completed so DELETE succeeds (200, not 409)
     with Session(client.app.state.engine) as session:  # type: ignore[attr-defined]
         thumb_jobs = list(
-            session.exec(
-                select(RenderJob).where(RenderJob.project_id == pid, RenderJob.job_type == "thumbnail")
-            ).all()
+            session.exec(select(RenderJob).where(RenderJob.project_id == pid, RenderJob.job_type == "thumbnail")).all()
         )
     assert len(thumb_jobs) == 2
     assert all(j.status == "completed" for j in thumb_jobs)

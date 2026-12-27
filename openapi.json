@@ -91,6 +91,17 @@
             "title": "Language Hint",
             "type": "string"
           },
+          "skip_stt": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skip Stt"
+          },
           "target_languages": {
             "anyOf": [
               {
@@ -138,9 +149,108 @@
             ],
             "title": "Whisper Model",
             "type": "string"
+          },
+          "workout_lead_in_ms": {
+            "default": 1500,
+            "maximum": 5000.0,
+            "minimum": 0.0,
+            "title": "Workout Lead In Ms",
+            "type": "integer"
+          },
+          "workout_preset": {
+            "default": "standard",
+            "enum": [
+              "standard",
+              "explosive_1rm",
+              "isometric_slow"
+            ],
+            "title": "Workout Preset",
+            "type": "string"
+          },
+          "workout_rack_out_ms": {
+            "default": 1000,
+            "maximum": 5000.0,
+            "minimum": 0.0,
+            "title": "Workout Rack Out Ms",
+            "type": "integer"
           }
         },
         "title": "DirectRequest",
+        "type": "object"
+      },
+      "ExplorerDirItem": {
+        "properties": {
+          "media_count": {
+            "default": 0,
+            "title": "Media Count",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "path"
+        ],
+        "title": "ExplorerDirItem",
+        "type": "object"
+      },
+      "ExplorerFileItem": {
+        "properties": {
+          "ext": {
+            "title": "Ext",
+            "type": "string"
+          },
+          "is_authorized": {
+            "default": false,
+            "title": "Is Authorized",
+            "type": "boolean"
+          },
+          "media_type": {
+            "enum": [
+              "video",
+              "audio"
+            ],
+            "title": "Media Type",
+            "type": "string"
+          },
+          "mtime_ms": {
+            "title": "Mtime Ms",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "parent_dir": {
+            "title": "Parent Dir",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "parent_dir",
+          "size_bytes",
+          "mtime_ms",
+          "ext",
+          "media_type"
+        ],
+        "title": "ExplorerFileItem",
         "type": "object"
       },
       "ExportArtifactItem": {
@@ -221,6 +331,16 @@
             "title": "Default Export Dir",
             "type": "string"
           },
+          "is_authorized": {
+            "default": true,
+            "title": "Is Authorized",
+            "type": "boolean"
+          },
+          "native_picker_available": {
+            "default": false,
+            "title": "Native Picker Available",
+            "type": "boolean"
+          },
           "parent_dir": {
             "anyOf": [
               {
@@ -231,6 +351,20 @@
               }
             ],
             "title": "Parent Dir"
+          },
+          "quick_places": {
+            "items": {
+              "$ref": "#/components/schemas/QuickPlaceItem"
+            },
+            "title": "Quick Places",
+            "type": "array"
+          },
+          "saved_roots": {
+            "items": {
+              "$ref": "#/components/schemas/SavedFolderResponse"
+            },
+            "title": "Saved Roots",
+            "type": "array"
           },
           "subdirectories": {
             "items": {
@@ -666,11 +800,56 @@
         "title": "MediaAssetResponse",
         "type": "object"
       },
+      "MediaAssetUpdateRequest": {
+        "properties": {
+          "role": {
+            "anyOf": [
+              {
+                "enum": [
+                  "main",
+                  "screen",
+                  "webcam",
+                  "mic",
+                  "bgm"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          },
+          "sync_offset_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sync Offset Ms"
+          }
+        },
+        "title": "MediaAssetUpdateRequest",
+        "type": "object"
+      },
       "MediaBrowseFile": {
         "properties": {
           "ext": {
             "title": "Ext",
             "type": "string"
+          },
+          "media_type": {
+            "default": "video",
+            "title": "Media Type",
+            "type": "string"
+          },
+          "mtime_ms": {
+            "default": 0,
+            "title": "Mtime Ms",
+            "type": "integer"
           },
           "name": {
             "title": "Name",
@@ -728,6 +907,93 @@
         "title": "MediaBrowseResponse",
         "type": "object"
       },
+      "MediaExploreResponse": {
+        "properties": {
+          "breadcrumbs": {
+            "items": {
+              "$ref": "#/components/schemas/ExplorerDirItem"
+            },
+            "title": "Breadcrumbs",
+            "type": "array"
+          },
+          "current_dir": {
+            "title": "Current Dir",
+            "type": "string"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/ExplorerFileItem"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "is_authorized": {
+            "default": false,
+            "title": "Is Authorized",
+            "type": "boolean"
+          },
+          "parent_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Dir"
+          },
+          "subdirectories": {
+            "items": {
+              "$ref": "#/components/schemas/ExplorerDirItem"
+            },
+            "title": "Subdirectories",
+            "type": "array"
+          }
+        },
+        "required": [
+          "current_dir"
+        ],
+        "title": "MediaExploreResponse",
+        "type": "object"
+      },
+      "MediaPlacesResponse": {
+        "properties": {
+          "lan_mode": {
+            "default": false,
+            "title": "Lan Mode",
+            "type": "boolean"
+          },
+          "native_picker_available": {
+            "title": "Native Picker Available",
+            "type": "boolean"
+          },
+          "native_picker_backend": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Native Picker Backend"
+          },
+          "places": {
+            "items": {
+              "$ref": "#/components/schemas/QuickPlaceItem"
+            },
+            "title": "Places",
+            "type": "array"
+          }
+        },
+        "required": [
+          "places",
+          "native_picker_available"
+        ],
+        "title": "MediaPlacesResponse",
+        "type": "object"
+      },
       "MediaScanRequest": {
         "properties": {
           "paths": {
@@ -758,6 +1024,154 @@
           "paths"
         ],
         "title": "MediaScanRequest",
+        "type": "object"
+      },
+      "MediaSearchResponse": {
+        "properties": {
+          "elapsed_ms": {
+            "default": 0,
+            "title": "Elapsed Ms",
+            "type": "integer"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/ExplorerFileItem"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "query": {
+            "title": "Query",
+            "type": "string"
+          },
+          "scope": {
+            "enum": [
+              "folder",
+              "library",
+              "computer"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "searched_roots": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Searched Roots",
+            "type": "array"
+          },
+          "total_scanned_dirs": {
+            "default": 0,
+            "title": "Total Scanned Dirs",
+            "type": "integer"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "scope",
+          "query"
+        ],
+        "title": "MediaSearchResponse",
+        "type": "object"
+      },
+      "NativePickRequest": {
+        "properties": {
+          "auto_authorize": {
+            "default": true,
+            "title": "Auto Authorize",
+            "type": "boolean"
+          },
+          "initial_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Initial Dir"
+          },
+          "mode": {
+            "default": "files",
+            "enum": [
+              "files",
+              "folder"
+            ],
+            "title": "Mode",
+            "type": "string"
+          }
+        },
+        "title": "NativePickRequest",
+        "type": "object"
+      },
+      "NativePickResponse": {
+        "properties": {
+          "authorized_roots": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Authorized Roots",
+            "type": "array"
+          },
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "backend": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backend"
+          },
+          "cancelled": {
+            "title": "Cancelled",
+            "type": "boolean"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/ExplorerFileItem"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "folder_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Path"
+          }
+        },
+        "required": [
+          "available",
+          "cancelled"
+        ],
+        "title": "NativePickResponse",
         "type": "object"
       },
       "PairingCompleteRequest": {
@@ -1151,6 +1565,11 @@
             "title": "Archetype",
             "type": "string"
           },
+          "director_metadata": {
+            "additionalProperties": true,
+            "title": "Director Metadata",
+            "type": "object"
+          },
           "export_dirs": {
             "items": {
               "type": "string"
@@ -1197,6 +1616,150 @@
           "postprod_config"
         ],
         "title": "ProjectResponse",
+        "type": "object"
+      },
+      "ProjectUpdateRequest": {
+        "properties": {
+          "archetype": {
+            "anyOf": [
+              {
+                "enum": [
+                  "gaming",
+                  "code-screen",
+                  "talking-head",
+                  "idea-pitch",
+                  "gym-workout",
+                  "react",
+                  "music",
+                  "maintenance"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archetype"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 140,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "primary_language": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "en",
+                  "pt-BR",
+                  "es",
+                  "de",
+                  "zh",
+                  "fr",
+                  "it"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Primary Language"
+          },
+          "target_languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "en",
+                    "pt-BR",
+                    "es",
+                    "de",
+                    "zh",
+                    "fr",
+                    "it"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Languages"
+          },
+          "target_resolution": {
+            "anyOf": [
+              {
+                "enum": [
+                  "1080p60",
+                  "1440p60"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Resolution"
+          }
+        },
+        "title": "ProjectUpdateRequest",
+        "type": "object"
+      },
+      "QuickPlaceItem": {
+        "properties": {
+          "folder_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Id"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "configured",
+              "saved",
+              "quick",
+              "drive"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "path",
+          "kind"
+        ],
+        "title": "QuickPlaceItem",
         "type": "object"
       },
       "ReadyResponse": {
@@ -1363,6 +1926,70 @@
         "title": "RecipeSummaryResponse",
         "type": "object"
       },
+      "SavedFolderCreateRequest": {
+        "properties": {
+          "label": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
+          "path": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "SavedFolderCreateRequest",
+        "type": "object"
+      },
+      "SavedFolderResponse": {
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "default": "media",
+            "enum": [
+              "media",
+              "export"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "label",
+          "created_at"
+        ],
+        "title": "SavedFolderResponse",
+        "type": "object"
+      },
       "ShortCreateRequest": {
         "properties": {
           "end_ms": {
@@ -1449,6 +2076,17 @@
               }
             ],
             "title": "Layout Mode"
+          },
+          "media_asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media Asset Id"
           },
           "start_ms": {
             "anyOf": [
@@ -2209,12 +2847,29 @@
               "delete_clip",
               "set_speed",
               "set_transition",
+              "insert_clip",
+              "duplicate_clip",
+              "merge_clips",
+              "renumber_overlays",
+              "set_clip_label",
+              "batch_workout_phase",
               "add_overlay",
               "update_overlay",
               "delete_overlay"
             ],
             "title": "Action",
             "type": "string"
+          },
+          "after_clip_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After Clip Id"
           },
           "clip_id": {
             "anyOf": [
@@ -2226,6 +2881,30 @@
               }
             ],
             "title": "Clip Id"
+          },
+          "clip_label": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clip Label"
+          },
+          "clip_offset_ms": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clip Offset Ms"
           },
           "crossfade_ms": {
             "anyOf": [
@@ -2276,6 +2955,17 @@
               }
             ],
             "title": "Enabled"
+          },
+          "media_asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media Asset Id"
           },
           "overlay_body": {
             "anyOf": [
@@ -2421,6 +3111,39 @@
             ],
             "title": "Split At Ms"
           },
+          "target_clip_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Clip Id"
+          },
+          "target_phases": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "stretching",
+                    "warmup",
+                    "working_set",
+                    "pr_set",
+                    "cooldown",
+                    "setup_rest"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Phases"
+          },
           "transition_type": {
             "anyOf": [
               {
@@ -2443,6 +3166,16 @@
             },
             "title": "Word Ids",
             "type": "array"
+          },
+          "workout_meta": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkoutOverlayMeta"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "zoom_center_x": {
             "anyOf": [
@@ -2561,6 +3294,66 @@
         ],
         "title": "ValidationError",
         "type": "object"
+      },
+      "WorkoutOverlayMeta": {
+        "properties": {
+          "ai_source": {
+            "default": "heuristic",
+            "title": "Ai Source",
+            "type": "string"
+          },
+          "confidence": {
+            "default": 0.9,
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Confidence",
+            "type": "number"
+          },
+          "exercise": {
+            "default": "",
+            "maxLength": 100,
+            "title": "Exercise",
+            "type": "string"
+          },
+          "is_pr": {
+            "default": false,
+            "title": "Is Pr",
+            "type": "boolean"
+          },
+          "phase": {
+            "default": "working_set",
+            "enum": [
+              "stretching",
+              "warmup",
+              "working_set",
+              "pr_set",
+              "cooldown",
+              "setup_rest"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "reps": {
+            "default": "",
+            "maxLength": 32,
+            "title": "Reps",
+            "type": "string"
+          },
+          "rpe": {
+            "default": "",
+            "maxLength": 16,
+            "title": "Rpe",
+            "type": "string"
+          },
+          "weight": {
+            "default": "",
+            "maxLength": 32,
+            "title": "Weight",
+            "type": "string"
+          }
+        },
+        "title": "WorkoutOverlayMeta",
+        "type": "object"
       }
     }
   },
@@ -2590,6 +3383,16 @@
               ],
               "title": "Parent"
             }
+          },
+          {
+            "in": "query",
+            "name": "explore",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Explore",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -2615,6 +3418,132 @@
           }
         },
         "summary": "Browse Export Directories",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/exports/pick-native": {
+      "post": {
+        "operationId": "pick_native_export_folder_api_exports_pick_native_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativePickRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativePickResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Pick Native Export Folder",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/exports/roots": {
+      "post": {
+        "operationId": "add_saved_export_root_api_exports_roots_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SavedFolderCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedFolderResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add Saved Export Root",
+        "tags": [
+          "export"
+        ]
+      }
+    },
+    "/api/exports/roots/{folder_id}": {
+      "delete": {
+        "operationId": "delete_saved_export_root_api_exports_roots__folder_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "folder_id",
+            "required": true,
+            "schema": {
+              "title": "Folder Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Saved Export Root Api Exports Roots  Folder Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Saved Export Root",
         "tags": [
           "export"
         ]
@@ -2773,6 +3702,374 @@
           }
         },
         "summary": "Browse Allowlisted Media",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
+    "/api/media/explore": {
+      "get": {
+        "operationId": "explore_local_media_api_media_explore_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Path"
+            }
+          },
+          {
+            "in": "query",
+            "name": "media_kind",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "title": "Media Kind",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "default": "newest",
+              "title": "Sort",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaExploreResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Explore Local Media",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
+    "/api/media/pick-native": {
+      "post": {
+        "operationId": "pick_native_media_api_media_pick_native_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativePickRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativePickResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Pick Native Media",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
+    "/api/media/places": {
+      "get": {
+        "operationId": "get_media_places_api_media_places_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaPlacesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Media Places",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
+    "/api/media/preview-thumb": {
+      "get": {
+        "operationId": "get_browse_preview_thumbnail_api_media_preview_thumb_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Browse Preview Thumbnail",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
+    "/api/media/roots": {
+      "get": {
+        "operationId": "list_saved_media_roots_api_media_roots_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SavedFolderResponse"
+                  },
+                  "title": "Response List Saved Media Roots Api Media Roots Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Saved Media Roots",
+        "tags": [
+          "ingest"
+        ]
+      },
+      "post": {
+        "operationId": "add_saved_media_root_api_media_roots_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SavedFolderCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedFolderResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add Saved Media Root",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
+    "/api/media/roots/{folder_id}": {
+      "delete": {
+        "operationId": "delete_saved_media_root_api_media_roots__folder_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "folder_id",
+            "required": true,
+            "schema": {
+              "title": "Folder Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Saved Media Root Api Media Roots  Folder Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Saved Media Root",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
+    "/api/media/search": {
+      "get": {
+        "operationId": "search_local_media_api_media_search_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Q",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "default": "library",
+              "title": "Scope",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Path"
+            }
+          },
+          {
+            "in": "query",
+            "name": "media_kind",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "title": "Media Kind",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "default": "newest",
+              "title": "Sort",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaSearchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Search Local Media",
         "tags": [
           "ingest"
         ]
@@ -3078,6 +4375,56 @@
         "tags": [
           "projects"
         ]
+      },
+      "patch": {
+        "operationId": "update_project_api_projects__project_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Project",
+        "tags": [
+          "projects"
+        ]
       }
     },
     "/api/projects/{project_id}/assets": {
@@ -3174,6 +4521,167 @@
         "summary": "Delete Project Asset",
         "tags": [
           "ingest"
+        ]
+      },
+      "patch": {
+        "operationId": "update_project_asset_api_projects__project_id__assets__asset_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "title": "Asset Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MediaAssetUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaAssetResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Project Asset",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/clips/{clip_id}/identify": {
+      "post": {
+        "operationId": "identify_single_clip_api_projects__project_id__clips__clip_id__identify_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "clip_id",
+            "required": true,
+            "schema": {
+              "title": "Clip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Identify Single Clip Api Projects  Project Id  Clips  Clip Id  Identify Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Identify Single Clip",
+        "tags": [
+          "timeline"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/clips/{clip_id}/thumbnail": {
+      "get": {
+        "operationId": "get_clip_thumbnail_api_projects__project_id__clips__clip_id__thumbnail_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "clip_id",
+            "required": true,
+            "schema": {
+              "title": "Clip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Clip Thumbnail",
+        "tags": [
+          "timeline"
         ]
       }
     },
@@ -3516,6 +5024,50 @@
         "summary": "Update Project Languages",
         "tags": [
           "projects"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/otio": {
+      "get": {
+        "operationId": "get_project_live_otio_api_projects__project_id__otio_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Project Live Otio Api Projects  Project Id  Otio Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Project Live Otio",
+        "tags": [
+          "export"
         ]
       }
     },

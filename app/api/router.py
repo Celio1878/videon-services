@@ -22,10 +22,8 @@ from sqlmodel import Session, select
 from app.audio.mastering import AudioMasteringConfig, build_master_audio_filter
 from app.color.grading import ColorGradeConfig, ensure_cube_lut_file
 from app.core.languages import (
-    format_set_title,
     format_step_title,
     get_language_spec,
-    humanize_media_stem,
     list_language_specs,
     normalize_language_code,
 )
@@ -35,7 +33,7 @@ from app.core.security import (
     resolve_allowlisted_media_path,
     sign_device_token,
 )
-from app.export.nle import export_fcpxml, export_mlt, export_otio, write_delivery_manifest
+from app.export.nle import build_otio_dict, export_fcpxml, export_mlt, export_otio, write_delivery_manifest
 from app.extras import thumbnails as thumb_mod
 from app.extras.enhancers import (
     extract_video_frame_for_thumbnail,
@@ -62,6 +60,7 @@ from app.graphics.renderer import (
     render_overlay_card_assets,
     slice_cues_for_window,
 )
+from app.ingest import explorer as media_explorer
 from app.ingest.proxy import ScratchCacheManager, generate_scrub_proxy_and_waveform
 from app.ingest.scanner import scan_media_assets
 from app.ingest.sync import compute_audio_lag_ms, extract_mono_wav_for_sync, read_mono_wav_float32
@@ -71,6 +70,8 @@ from app.models.dto import (
     AssetDeleteResponse,
     CaptionCueUpdateRequest,
     DirectRequest,
+    ExplorerDirItem,
+    ExplorerFileItem,
     ExportArtifactItem,
     ExportArtifactListResponse,
     ExportDirectoryBrowseResponse,
@@ -79,9 +80,15 @@ from app.models.dto import (
     JobResponse,
     LanguageSpecResponse,
     MediaAssetResponse,
+    MediaAssetUpdateRequest,
     MediaBrowseFile,
     MediaBrowseResponse,
+    MediaExploreResponse,
+    MediaPlacesResponse,
     MediaScanRequest,
+    MediaSearchResponse,
+    NativePickRequest,
+    NativePickResponse,
     PairingCompleteRequest,
     PairingCompleteResponse,
     PairingStartResponse,
@@ -90,7 +97,11 @@ from app.models.dto import (
     ProjectDeleteResponse,
     ProjectLanguagesUpdateRequest,
     ProjectResponse,
+    ProjectUpdateRequest,
+    QuickPlaceItem,
     RecipeSummaryResponse,
+    SavedFolderCreateRequest,
+    SavedFolderResponse,
     ShortCreateRequest,
     ShortUpdateRequest,
     SyncRequest,
@@ -106,6 +117,7 @@ from app.models.dto import (
     ThumbnailVariantItem,
     TimelineEditRequest,
     TranslateRequest,
+    WorkoutOverlayMeta,
 )
 from app.models.schema import (
     AudioStream,
@@ -117,16 +129,21 @@ from app.models.schema import (
     PipelineStageCheckpoint,
     Project,
     RenderJob,
+    SavedFolder,
     ScratchCacheEntry,
     ShortCandidate,
     TimelineClip,
     TimelineRevision,
     TranscriptWord,
 )
-from app.recipes.director import build_archetype_rough_cut, build_subtitle_files
+from app.recipes.director import (
+    build_archetype_rough_cut,
+    build_subtitle_files,
+    collect_workout_candidate_windows,
+)
 from app.recipes.registry import build_default_postprod_dict, get_recipe_spec, list_recipe_summaries
 from app.render.compiler import ClipSegmentSpec, FFmpegFiltergraphBuilder, RenderSpec
-from app.timeline.edl import apply_timeline_edit, redo_revision, undo_revision
+from app.timeline.edl import _sync_clip_linked_overlays, apply_timeline_edit, redo_revision, undo_revision
 
 router = APIRouter()
 
@@ -222,6 +239,12 @@ def _project_to_dto(
     session: Session | None = None,
     settings: Any | None = None,
 ) -> ProjectResponse:
+    try:
+        dir_meta = json.loads(getattr(p, "director_metadata_json", "{}") or "{}")
+        if not isinstance(dir_meta, dict):
+            dir_meta = {}
+    except Exception:  # noqa: BLE001
+        dir_meta = {}
     return ProjectResponse(
         id=p.id,
         name=p.name,
@@ -232,6 +255,7 @@ def _project_to_dto(
         target_resolution=p.target_resolution,
         active_revision_id=p.active_revision_id,
         postprod_config=json.loads(p.postprod_config_json or "{}"),
+        director_metadata=dir_meta,
     )
 
 
@@ -339,6 +363,73 @@ async def get_project(project_id: str, request: Request) -> ProjectResponse:
         return _project_to_dto(proj, session, settings)
 
 
+@router.patch("/api/projects/{project_id}", response_model=ProjectResponse, tags=["projects"])
+async def update_project(
+    project_id: str,
+    payload: ProjectUpdateRequest,
+    request: Request,
+) -> ProjectResponse:
+    settings = request.app.state.settings
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        if payload.name is not None:
+            proj.name = payload.name.strip()
+        if payload.archetype is not None and payload.archetype != proj.archetype:
+            prev_default = _default_postprod_json(proj.archetype)
+            proj.archetype = payload.archetype
+            if (proj.postprod_config_json or "{}") in ("{}", prev_default):
+                proj.postprod_config_json = _default_postprod_json(payload.archetype)
+        if payload.target_resolution is not None:
+            proj.target_resolution = payload.target_resolution
+        if payload.primary_language is not None:
+            proj.primary_language = payload.primary_language
+        if payload.target_languages is not None:
+            proj.target_languages_json = json.dumps(list(dict.fromkeys(payload.target_languages)))
+        proj.updated_at = datetime.now(tz=UTC)
+        session.add(proj)
+        session.commit()
+        session.refresh(proj)
+        return _project_to_dto(proj, session, settings)
+
+
+@router.patch(
+    "/api/projects/{project_id}/assets/{asset_id}",
+    response_model=MediaAssetResponse,
+    tags=["ingest"],
+)
+async def update_project_asset(
+    project_id: str,
+    asset_id: str,
+    payload: MediaAssetUpdateRequest,
+    request: Request,
+) -> MediaAssetResponse:
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        asset = session.get(MediaAsset, asset_id)
+        if not asset or asset.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Media asset not found")
+        active_job = session.exec(
+            select(RenderJob).where(
+                RenderJob.project_id == project_id,
+                RenderJob.status.in_(["running", "queued"]),  # type: ignore[attr-defined]
+            )
+        ).first()
+        if active_job is not None:
+            raise HTTPException(status_code=409, detail="Cannot update asset while a job is running or queued")
+        if payload.role is not None:
+            asset.role = payload.role
+        if payload.sync_offset_ms is not None:
+            asset.sync_offset_ms = payload.sync_offset_ms
+        session.add(asset)
+        session.commit()
+        session.refresh(asset)
+        return _asset_to_dto(session, asset)
+
+
 @router.patch("/api/projects/{project_id}/languages", response_model=ProjectResponse, tags=["projects"])
 async def update_project_languages(
     project_id: str,
@@ -394,9 +485,63 @@ def _walk_media_root(root: Path, resolved_root: Path, *, max_depth: int = 3) -> 
     return files
 
 
+def _saved_folder_to_dto(sf: SavedFolder) -> SavedFolderResponse:
+    return SavedFolderResponse(
+        id=sf.id,
+        path=sf.path,
+        kind="export" if sf.kind == "export" else "media",
+        label=sf.label or Path(sf.path).name or sf.path,
+        created_at=sf.created_at.isoformat(),
+    )
+
+
+def _get_effective_media_roots(session: Session, settings: Any) -> list[Path]:
+    raw = [r.resolve(strict=False) for r in settings.media_roots]
+    for sf in session.exec(select(SavedFolder).where(SavedFolder.kind == "media")).all():
+        p = Path(sf.path).resolve(strict=False)
+        if p.exists() and p.is_dir():
+            raw.append(p)
+    deduped: list[Path] = []
+    for p in raw:
+        if p not in deduped:
+            deduped.append(p)
+    return deduped
+
+
+def _persist_saved_folder(
+    session: Session,
+    *,
+    raw_path: str | Path,
+    kind: str,
+    label: str | None = None,
+) -> SavedFolder:
+    resolved = media_explorer.validate_local_browsable_dir(raw_path)
+    resolved_str = str(resolved)
+    existing = session.exec(
+        select(SavedFolder).where(SavedFolder.kind == kind, SavedFolder.path == resolved_str)
+    ).first()
+    if existing is not None:
+        if label and label.strip():
+            existing.label = label.strip()[:120]
+            session.add(existing)
+            session.commit()
+            session.refresh(existing)
+        return existing
+    sf = SavedFolder(
+        path=resolved_str,
+        kind=kind,
+        label=(label.strip() if label and label.strip() else resolved.name or resolved_str)[:120],
+    )
+    session.add(sf)
+    session.commit()
+    session.refresh(sf)
+    return sf
+
+
 @router.get("/api/media/browse", response_model=MediaBrowseResponse, tags=["ingest"])
 async def browse_allowlisted_media(request: Request, root_index: int | None = None) -> MediaBrowseResponse:
-    roots = request.app.state.settings.media_roots
+    with Session(request.app.state.engine) as session:
+        roots = _get_effective_media_roots(session, request.app.state.settings)
     selected_roots = [roots[root_index]] if root_index is not None and 0 <= root_index < len(roots) else roots
     files: list[MediaBrowseFile] = []
     for root in selected_roots:
@@ -405,6 +550,230 @@ async def browse_allowlisted_media(request: Request, root_index: int | None = No
             continue
         files.extend(_walk_media_root(root, resolved_root, max_depth=3))
     return MediaBrowseResponse(roots=[str(r) for r in roots], files=files)
+
+
+@router.get("/api/media/places", response_model=MediaPlacesResponse, tags=["ingest"])
+async def get_media_places(request: Request) -> MediaPlacesResponse:
+    settings = request.app.state.settings
+    with Session(request.app.state.engine) as session:
+        saved = list(session.exec(select(SavedFolder).where(SavedFolder.kind == "media")).all())
+    raw_places = media_explorer.discover_quick_places(settings, saved, kind="media")
+    backend = None if settings.lan_mode else media_explorer.detect_native_picker()
+    return MediaPlacesResponse(
+        places=[QuickPlaceItem(**p) for p in raw_places],
+        native_picker_available=backend is not None,
+        native_picker_backend=backend,
+        lan_mode=bool(settings.lan_mode),
+    )
+
+
+@router.get("/api/media/roots", response_model=list[SavedFolderResponse], tags=["ingest"])
+async def list_saved_media_roots(request: Request) -> list[SavedFolderResponse]:
+    with Session(request.app.state.engine) as session:
+        rows = list(session.exec(select(SavedFolder).where(SavedFolder.kind == "media")).all())
+    return [_saved_folder_to_dto(r) for r in rows]
+
+
+@router.post("/api/media/roots", response_model=SavedFolderResponse, status_code=201, tags=["ingest"])
+async def add_saved_media_root(payload: SavedFolderCreateRequest, request: Request) -> SavedFolderResponse:
+    settings = request.app.state.settings
+    if settings.lan_mode:
+        raise HTTPException(status_code=403, detail="Adding local folders is disabled in --lan mode")
+    try:
+        with Session(request.app.state.engine) as session:
+            sf = _persist_saved_folder(session, raw_path=payload.path, kind="media", label=payload.label)
+            return _saved_folder_to_dto(sf)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.delete("/api/media/roots/{folder_id}", tags=["ingest"])
+async def delete_saved_media_root(folder_id: str, request: Request) -> dict[str, Any]:
+    if request.app.state.settings.lan_mode:
+        raise HTTPException(status_code=403, detail="Removing saved folders is disabled in --lan mode")
+    with Session(request.app.state.engine) as session:
+        sf = session.get(SavedFolder, folder_id)
+        if not sf or sf.kind != "media":
+            raise HTTPException(status_code=404, detail="Saved media folder not found")
+        session.delete(sf)
+        session.commit()
+    return {"deleted": True, "id": folder_id}
+
+
+@router.get("/api/media/explore", response_model=MediaExploreResponse, tags=["ingest"])
+async def explore_local_media(
+    request: Request,
+    path: str | None = None,
+    media_kind: str = "all",
+    sort: str = "newest",
+) -> MediaExploreResponse:
+    settings = request.app.state.settings
+    kind_val = media_kind if media_kind in ("all", "video", "audio") else "all"
+    sort_val = sort if sort in ("newest", "name", "size") else "newest"
+    with Session(request.app.state.engine) as session:
+        effective_roots = _get_effective_media_roots(session, settings)
+    target = Path(path) if path else (effective_roots[0] if effective_roots else Path.home())
+    try:
+        resolved_dir = media_explorer.validate_local_browsable_dir(target)
+        if settings.lan_mode and not any(resolved_dir == r or resolved_dir.is_relative_to(r) for r in effective_roots):
+            raise HTTPException(status_code=403, detail="Directory outside allowlisted roots in --lan mode")
+        result = media_explorer.explore_directory(
+            resolved_dir,
+            effective_roots=effective_roots,
+            media_kind=kind_val,  # type: ignore[arg-type]
+            sort_by=sort_val,  # type: ignore[arg-type]
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return MediaExploreResponse(
+        current_dir=result["current_dir"],
+        parent_dir=result["parent_dir"],
+        is_authorized=result["is_authorized"],
+        breadcrumbs=[ExplorerDirItem(**b) for b in result["breadcrumbs"]],
+        subdirectories=[ExplorerDirItem(**d) for d in result["subdirectories"]],
+        files=[ExplorerFileItem(**f) for f in result["files"]],
+    )
+
+
+@router.get("/api/media/search", response_model=MediaSearchResponse, tags=["ingest"])
+async def search_local_media(
+    request: Request,
+    q: str = "",
+    scope: str = "library",
+    path: str | None = None,
+    media_kind: str = "all",
+    sort: str = "newest",
+) -> MediaSearchResponse:
+    settings = request.app.state.settings
+    scope_val = scope if scope in ("folder", "library", "computer") else "library"
+    kind_val = media_kind if media_kind in ("all", "video", "audio") else "all"
+    sort_val = sort if sort in ("newest", "name", "size") else "newest"
+    if settings.lan_mode and scope_val == "computer":
+        raise HTTPException(status_code=403, detail="Computer-wide search is disabled in --lan mode")
+    with Session(request.app.state.engine) as session:
+        effective_roots = _get_effective_media_roots(session, settings)
+    try:
+        if settings.lan_mode and scope_val == "folder" and path:
+            resolved_dir = media_explorer.validate_local_browsable_dir(path)
+            if not any(resolved_dir == r or resolved_dir.is_relative_to(r) for r in effective_roots):
+                raise HTTPException(status_code=403, detail="Search folder outside allowlisted roots in --lan mode")
+        result = await media_explorer.search_computer_media(
+            query=q,
+            scope=scope_val,  # type: ignore[arg-type]
+            folder_path=path,
+            effective_roots=effective_roots,
+            settings=settings,
+            media_kind=kind_val,  # type: ignore[arg-type]
+            sort_by=sort_val,  # type: ignore[arg-type]
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return MediaSearchResponse(
+        scope=result["scope"],
+        query=result["query"],
+        searched_roots=result["searched_roots"],
+        files=[ExplorerFileItem(**f) for f in result["files"]],
+        total_scanned_dirs=result["total_scanned_dirs"],
+        truncated=result["truncated"],
+        elapsed_ms=result["elapsed_ms"],
+    )
+
+
+@router.post("/api/media/pick-native", response_model=NativePickResponse, tags=["ingest"])
+async def pick_native_media(payload: NativePickRequest, request: Request) -> NativePickResponse:
+    settings = request.app.state.settings
+    if settings.lan_mode:
+        raise HTTPException(status_code=403, detail="Native OS picker is disabled in --lan mode")
+    dialog_res = await media_explorer.pick_native_dialog(payload.mode, initial_dir=payload.initial_dir)
+    if not dialog_res["available"] or dialog_res["cancelled"]:
+        return NativePickResponse(
+            available=bool(dialog_res["available"]),
+            cancelled=bool(dialog_res["cancelled"]),
+            backend=dialog_res["backend"],
+            detail=dialog_res.get("detail"),
+        )
+    authorized_roots: list[str] = []
+    files: list[ExplorerFileItem] = []
+    folder_path: str | None = None
+    with Session(request.app.state.engine) as session:
+        if payload.mode == "folder":
+            raw_dir = dialog_res["paths"][0]
+            try:
+                resolved_dir = media_explorer.validate_local_browsable_dir(raw_dir)
+            except (PermissionError, FileNotFoundError) as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            folder_path = str(resolved_dir)
+            if payload.auto_authorize:
+                sf = _persist_saved_folder(session, raw_path=resolved_dir, kind="media")
+                authorized_roots.append(sf.path)
+        else:
+            seen_parents: set[str] = set()
+            for raw_file in dialog_res["paths"]:
+                try:
+                    resolved_f = media_explorer.validate_local_browsable_media_file(raw_file)
+                except (PermissionError, FileNotFoundError):
+                    continue
+                parent = resolved_f.parent
+                if payload.auto_authorize and str(parent) not in seen_parents:
+                    seen_parents.add(str(parent))
+                    sf = _persist_saved_folder(session, raw_path=parent, kind="media")
+                    authorized_roots.append(sf.path)
+                st = resolved_f.stat()
+                ext = resolved_f.suffix.lstrip(".").lower()
+                files.append(
+                    ExplorerFileItem(
+                        name=resolved_f.name,
+                        path=str(resolved_f),
+                        parent_dir=str(parent),
+                        size_bytes=int(st.st_size),
+                        mtime_ms=int(st.st_mtime * 1000),
+                        ext=ext,
+                        media_type="video" if resolved_f.suffix.lower() in media_explorer.VIDEO_EXTS else "audio",
+                        is_authorized=True if payload.auto_authorize else False,
+                    )
+                )
+    return NativePickResponse(
+        available=True,
+        cancelled=False,
+        backend=dialog_res["backend"],
+        files=files,
+        folder_path=folder_path,
+        authorized_roots=authorized_roots,
+        detail=dialog_res.get("detail"),
+    )
+
+
+@router.get("/api/media/preview-thumb", tags=["ingest"])
+async def get_browse_preview_thumbnail(path: str, request: Request) -> Response:
+    settings = request.app.state.settings
+    runner = request.app.state.media_runner
+    try:
+        if settings.lan_mode:
+            with Session(request.app.state.engine) as session:
+                effective_roots = _get_effective_media_roots(session, settings)
+            resolved_f = resolve_allowlisted_media_path(path, effective_roots)
+        else:
+            resolved_f = media_explorer.validate_local_browsable_media_file(path)
+        thumb_path = await media_explorer.ensure_browse_thumbnail(
+            resolved_f,
+            scratch_dir=settings.scratch_dir,
+            runner=runner,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(
+        thumb_path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @router.get("/api/projects/{project_id}/assets", response_model=list[MediaAssetResponse], tags=["ingest"])
@@ -424,12 +793,13 @@ async def scan_media(project_id: str, payload: MediaScanRequest, request: Reques
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found")
         try:
+            effective_roots = _get_effective_media_roots(session, request.app.state.settings)
             assets = await scan_media_assets(
                 session,
                 project_id=project_id,
                 paths=payload.paths,
                 roles=payload.roles,
-                allowlisted_roots=request.app.state.settings.media_roots,
+                allowlisted_roots=effective_roots,
                 runner=request.app.state.media_runner,
             )
         except PermissionError as exc:
@@ -621,72 +991,83 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
     async def _execute() -> dict[str, Any]:
         if queue.is_cancelled(job.id):
             raise JobCancelledError()
-        await queue.start_stage(job.id, stage_name="stt_bilingual", progress_pct=10.0, vram_used_gb=1.4)
-        async with vram.stage("stt_bilingual", estimated_vram_gb=1.4, unload_cb=stt_provider.unload):
-            from app.stt.provider import SilenceInterval, STTResult, TranscribedWord
+        from app.stt.provider import SilenceInterval, STTResult, TranscribedWord
 
-            stt_res = await stt_provider.transcribe(
-                primary_source_path,
-                language_hint=payload.language_hint,
-                tech_glossary=tech_glossary,
-                model_override=whisper_override,
-            )
-            all_words = [
-                TranscribedWord(
-                    text=w.text,
-                    start_ms=w.start_ms,
-                    end_ms=w.end_ms,
-                    language=w.language,
-                    confidence=w.confidence,
-                    is_filler=w.is_filler,
-                    media_asset_id=w.media_asset_id or primary_asset.id,
-                )
-                for w in stt_res.words
-            ]
-            all_sils = [
-                SilenceInterval(
-                    start_ms=s.start_ms,
-                    end_ms=s.end_ms,
-                    media_asset_id=s.media_asset_id or primary_asset.id,
-                )
-                for s in stt_res.silences
-            ]
-            # Multi-clip STT: keep local per-asset timestamps & true media_asset_id ownership
-            if archetype_val != "gym-workout" and len(video_asset_specs) > 1:
-                for aid, spath, _sdur, _shdr, role in video_asset_specs[:4]:
-                    if aid == primary_asset.id or spath == primary_source_path:
-                        continue
-                    # Skip silent webcam unless it's a react recipe where reactor mic lives on webcam
-                    if role == "webcam" and archetype_val != "react":
-                        continue
-                    extra_stt = await stt_provider.transcribe(
-                        spath,
-                        language_hint=payload.language_hint,
-                        tech_glossary=tech_glossary,
-                        model_override=whisper_override,
-                    )
-                    for w in extra_stt.words:
-                        all_words.append(
-                            TranscribedWord(
-                                text=w.text,
-                                start_ms=w.start_ms,
-                                end_ms=w.end_ms,
-                                language=w.language,
-                                confidence=w.confidence,
-                                is_filler=w.is_filler,
-                                media_asset_id=aid,
-                            )
-                        )
-                    for s in extra_stt.silences:
-                        all_sils.append(SilenceInterval(start_ms=s.start_ms, end_ms=s.end_ms, media_asset_id=aid))
-            stt_res = STTResult(language=stt_res.language, words=all_words, silences=all_sils)
+        if payload.skip_stt:
+            hint_lang = normalize_language_code(payload.language_hint) if payload.language_hint != "auto" else "en"
+            stt_res = STTResult(language=hint_lang, words=[], silences=[])
             await queue.record_stage(
                 job.id,
                 stage_name="stt_bilingual",
                 progress_pct=35.0,
-                vram_used_gb=1.4,
-                output={"words": len(stt_res.words), "language": stt_res.language},
+                vram_used_gb=0.0,
+                output={"words": 0, "language": hint_lang, "skipped": True},
             )
+        else:
+            await queue.start_stage(job.id, stage_name="stt_bilingual", progress_pct=10.0, vram_used_gb=1.4)
+            async with vram.stage("stt_bilingual", estimated_vram_gb=1.4, unload_cb=stt_provider.unload):
+                stt_res = await stt_provider.transcribe(
+                    primary_source_path,
+                    language_hint=payload.language_hint,
+                    tech_glossary=tech_glossary,
+                    model_override=whisper_override,
+                )
+                all_words = [
+                    TranscribedWord(
+                        text=w.text,
+                        start_ms=w.start_ms,
+                        end_ms=w.end_ms,
+                        language=w.language,
+                        confidence=w.confidence,
+                        is_filler=w.is_filler,
+                        media_asset_id=w.media_asset_id or primary_asset.id,
+                    )
+                    for w in stt_res.words
+                ]
+                all_sils = [
+                    SilenceInterval(
+                        start_ms=s.start_ms,
+                        end_ms=s.end_ms,
+                        media_asset_id=s.media_asset_id or primary_asset.id,
+                    )
+                    for s in stt_res.silences
+                ]
+                # Multi-clip STT: keep local per-asset timestamps & true media_asset_id ownership
+                if archetype_val != "gym-workout" and len(video_asset_specs) > 1:
+                    for aid, spath, _sdur, _shdr, role in video_asset_specs[:4]:
+                        if aid == primary_asset.id or spath == primary_source_path:
+                            continue
+                        # Skip silent webcam unless it's a react recipe where reactor mic lives on webcam
+                        if role == "webcam" and archetype_val != "react":
+                            continue
+                        extra_stt = await stt_provider.transcribe(
+                            spath,
+                            language_hint=payload.language_hint,
+                            tech_glossary=tech_glossary,
+                            model_override=whisper_override,
+                        )
+                        for w in extra_stt.words:
+                            all_words.append(
+                                TranscribedWord(
+                                    text=w.text,
+                                    start_ms=w.start_ms,
+                                    end_ms=w.end_ms,
+                                    language=w.language,
+                                    confidence=w.confidence,
+                                    is_filler=w.is_filler,
+                                    media_asset_id=aid,
+                                )
+                            )
+                        for s in extra_stt.silences:
+                            all_sils.append(SilenceInterval(start_ms=s.start_ms, end_ms=s.end_ms, media_asset_id=aid))
+                stt_res = STTResult(language=stt_res.language, words=all_words, silences=all_sils)
+                await queue.record_stage(
+                    job.id,
+                    stage_name="stt_bilingual",
+                    progress_pct=35.0,
+                    vram_used_gb=1.4,
+                    output={"words": len(stt_res.words), "language": stt_res.language},
+                )
 
         if queue.is_cancelled(job.id):
             raise JobCancelledError()
@@ -695,7 +1076,14 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
             vision_by_asset_id: dict[str, Any] = {}
             if recipe_spec.multi_clip_assembly:
                 for aid, spath, _dur, _shdr, _role in video_asset_specs:
-                    vision_by_asset_id[aid] = await vision_analyzer.analyze(spath, archetype=archetype_val)
+                    if archetype_val == "gym-workout":
+                        vision_by_asset_id[aid] = await vision_analyzer.analyze(
+                            spath,
+                            archetype=archetype_val,
+                            workout_preset=payload.workout_preset,
+                        )
+                    else:
+                        vision_by_asset_id[aid] = await vision_analyzer.analyze(spath, archetype=archetype_val)
                 vision_res = vision_by_asset_id[primary_asset.id]
                 total_sets = sum(len(v.active_sets) for v in vision_by_asset_id.values())
                 await queue.record_stage(
@@ -710,12 +1098,20 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
                     },
                 )
             else:
-                vision_res = await vision_analyzer.analyze(primary_source_path, archetype=archetype_val)
+                if archetype_val == "gym-workout":
+                    vision_res = await vision_analyzer.analyze(
+                        primary_source_path,
+                        archetype=archetype_val,
+                        workout_preset=payload.workout_preset,
+                    )
+                else:
+                    vision_res = await vision_analyzer.analyze(primary_source_path, archetype=archetype_val)
                 vision_by_asset_id[primary_asset.id] = vision_res
                 webcam_spec = next((sp for sp in video_asset_specs if sp[4] == "webcam"), None)
                 if webcam_spec is not None and webcam_spec[0] != primary_asset.id:
                     vision_by_asset_id[webcam_spec[0]] = await vision_analyzer.analyze(
-                        webcam_spec[1], archetype="talking-head"
+                        webcam_spec[1],
+                        archetype="talking-head",
                     )
                 await queue.record_stage(
                     job.id,
@@ -732,6 +1128,7 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
         if archetype_val == "gym-workout" and not transcript_text.strip():
             total_sets = sum(len(v.active_sets) for v in vision_by_asset_id.values())
             transcript_text = f"[gym-workout: {total_sets} active lifting sets across {len(video_asset_specs)} clips]"
+        workout_idents: list[Any] | None = None
         async with vram.stage("ollama_director", estimated_vram_gb=5.8, unload_cb=llm_provider.unload):
             scratch_root.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=scratch_root, prefix="videon_dir_kf_") as kf_tmp:
@@ -757,6 +1154,53 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
                     language=stt_res.language,
                     keyframe_paths=kf_paths or None,
                 )
+
+            if archetype_val == "gym-workout":
+                clip_thumb_dir = scratch_root / "clip_thumbs" / project_id
+                clip_thumb_dir.mkdir(parents=True, exist_ok=True)
+                with Session(request.app.state.engine) as session:
+                    gym_assets = [
+                        a
+                        for a in session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all()
+                        if a.role != "bgm"
+                    ]
+                    gym_primary = next((a for a in gym_assets if a.role in ("screen", "main")), gym_assets[0])
+                    cand_wins = collect_workout_candidate_windows(
+                        video_assets=gym_assets,
+                        primary_asset=gym_primary,
+                        vision=vision_res,
+                        vision_by_asset_id=vision_by_asset_id or None,
+                        workout_lead_in_ms=payload.workout_lead_in_ms,
+                        workout_rack_out_ms=payload.workout_rack_out_ms,
+                    )
+                seg_inputs: list[dict[str, Any]] = []
+                for idx_w, (w_asset, s_in, s_out, w_obj, _gaps) in enumerate(cand_wins):
+                    mid_ms = (s_in + s_out) // 2
+                    kf_cache = clip_thumb_dir / f"{w_asset.id}_{mid_ms}.jpg"
+                    if not kf_cache.is_file() and media_runner.capabilities().ffmpeg_available:
+                        await extract_video_frame_for_thumbnail(
+                            Path(w_asset.source_path),
+                            kf_cache,
+                            media_runner,
+                            timestamp_sec=max(0.05, mid_ms / 1000.0),
+                            is_hdr=bool(getattr(w_asset, "is_hdr", False)),
+                        )
+                    seg_inputs.append(
+                        {
+                            "index": idx_w,
+                            "duration_ms": max(0, s_out - s_in),
+                            "peak_energy": w_obj.peak_energy,
+                            "source_stem": Path(w_asset.source_path).stem,
+                            "keyframe_path": str(kf_cache) if kf_cache.is_file() else None,
+                        }
+                    )
+                id_lang = (
+                    normalize_language_code(payload.language_hint)
+                    if payload.language_hint != "auto"
+                    else normalize_language_code(stt_res.language)
+                )
+                workout_idents = await llm_provider.identify_workout_segments(segments=seg_inputs, language=id_lang)
+
             await queue.record_stage(
                 job.id,
                 stage_name="ollama_director",
@@ -780,6 +1224,9 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
                 vision=vision_res,
                 plan=plan,
                 vision_by_asset_id=vision_by_asset_id or None,
+                workout_lead_in_ms=payload.workout_lead_in_ms,
+                workout_rack_out_ms=payload.workout_rack_out_ms,
+                workout_identifications=workout_idents,
             )
         await queue.record_stage(
             job.id,
@@ -972,12 +1419,7 @@ async def translate_project(project_id: str, payload: TranslateRequest, request:
                         if not payload.overwrite and tl in ov_tr:
                             continue
                         if proj_archetype == "gym-workout":
-                            ov_tr[tl] = {
-                                "title": format_set_title(oi + 1, tl),
-                                "body": humanize_media_stem(
-                                    str(json.loads(ov_row.payload_json or "{}").get("body", ""))
-                                ),
-                            }
+                            continue
                         elif proj_archetype == "maintenance":
                             ov_tr[tl] = {
                                 "title": format_step_title(oi + 1, tl),
@@ -1001,6 +1443,8 @@ async def translate_project(project_id: str, payload: TranslateRequest, request:
                 dm["localized"] = loc_dict
                 proj_row.director_metadata_json = json.dumps(dm, ensure_ascii=False)
                 session.add(proj_row)
+                if proj_archetype == "gym-workout":
+                    _sync_clip_linked_overlays(session, rev_id=active_rev_id, project=proj_row, force_renumber=False)
                 session.commit()
 
         await queue.record_stage(
@@ -1102,6 +1546,180 @@ async def timeline_undo(project_id: str, request: Request) -> dict[str, Any]:
         return {"revision_id": rev.id, "summary": rev.summary}
 
 
+@router.get("/api/projects/{project_id}/clips/{clip_id}/thumbnail", tags=["timeline"])
+async def get_clip_thumbnail(project_id: str, clip_id: str, request: Request) -> FileResponse:
+    settings = request.app.state.settings
+    runner = request.app.state.media_runner
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        clip = session.get(TimelineClip, clip_id)
+        if not clip:
+            raise HTTPException(status_code=404, detail="Clip not found")
+        asset = session.get(MediaAsset, clip.media_asset_id)
+        if not asset or asset.project_id != project_id:
+            raise HTTPException(status_code=404, detail="Media asset not found")
+        mid_ms = (max(0, clip.source_in_ms) + max(0, clip.source_out_ms)) // 2
+        src_path = Path(asset.source_path)
+        is_hdr = bool(getattr(asset, "is_hdr", False))
+        aid = asset.id
+
+    thumb_dir = (settings.scratch_dir / "clip_thumbs" / project_id).resolve()
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    target = (thumb_dir / f"{aid}_{mid_ms}.jpg").resolve()
+    if not target.is_relative_to(thumb_dir):
+        raise HTTPException(status_code=403, detail="Invalid clip thumbnail path")
+    if not target.is_file():
+        extracted: Path | None = None
+        if runner.capabilities().ffmpeg_available and src_path.is_file():
+            extracted = await extract_video_frame_for_thumbnail(
+                src_path,
+                target,
+                runner,
+                timestamp_sec=max(0.05, mid_ms / 1000.0),
+                is_hdr=is_hdr,
+            )
+        if extracted is None or not target.is_file():
+            placeholder = _PILImage.new("RGB", (320, 180), (15, 23, 42))
+            placeholder.save(target, format="JPEG", quality=80)
+    return FileResponse(path=target, media_type="image/jpeg")
+
+
+@router.post("/api/projects/{project_id}/clips/{clip_id}/identify", tags=["timeline"])
+async def identify_single_clip(project_id: str, clip_id: str, request: Request) -> dict[str, Any]:
+    settings = request.app.state.settings
+    runner = request.app.state.media_runner
+    vram = request.app.state.vram_manager
+    llm_provider = request.app.state.llm_provider
+
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        if not proj.active_revision_id:
+            raise HTTPException(status_code=400, detail="Project has no active timeline revision yet.")
+        clip = session.get(TimelineClip, clip_id)
+        if not clip or clip.revision_id != proj.active_revision_id:
+            raise HTTPException(status_code=404, detail="Clip not found")
+        asset = session.get(MediaAsset, clip.media_asset_id)
+        if not asset:
+            raise HTTPException(status_code=404, detail="Media asset not found")
+        mid_ms = (max(0, clip.source_in_ms) + max(0, clip.source_out_ms)) // 2
+        dur_ms = max(0, clip.source_out_ms - clip.source_in_ms)
+        src_path = Path(asset.source_path)
+        stem = src_path.stem
+        is_hdr = bool(getattr(asset, "is_hdr", False))
+        aid = asset.id
+        id_lang = normalize_language_code(proj.primary_language) if proj.primary_language != "auto" else "en"
+        existing_ov = session.exec(
+            select(OverlayElement).where(
+                OverlayElement.revision_id == proj.active_revision_id,
+                OverlayElement.clip_id == clip.id,
+            )
+        ).first()
+        existing_ov_id = existing_ov.id if existing_ov is not None else None
+        existing_w: dict[str, Any] = {}
+        if existing_ov is not None:
+            try:
+                p_data = json.loads(existing_ov.payload_json or "{}")
+                if isinstance(p_data.get("workout"), dict):
+                    existing_w = p_data["workout"]
+            except Exception:  # noqa: BLE001
+                existing_w = {}
+
+    thumb_dir = (settings.scratch_dir / "clip_thumbs" / project_id).resolve()
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    kf_path = thumb_dir / f"{aid}_{mid_ms}.jpg"
+    if not kf_path.is_file() and runner.capabilities().ffmpeg_available and src_path.is_file():
+        await extract_video_frame_for_thumbnail(
+            src_path,
+            kf_path,
+            runner,
+            timestamp_sec=max(0.05, mid_ms / 1000.0),
+            is_hdr=is_hdr,
+        )
+
+    async with vram.stage("ollama_clip_identify", estimated_vram_gb=5.8, unload_cb=llm_provider.unload):
+        guesses = await llm_provider.identify_workout_segments(
+            segments=[
+                {
+                    "index": 0,
+                    "duration_ms": dur_ms,
+                    "peak_energy": 10.0,
+                    "source_stem": stem,
+                    "keyframe_path": str(kf_path) if kf_path.is_file() else None,
+                }
+            ],
+            language=id_lang,
+        )
+    guess = guesses[0]
+    w_meta = WorkoutOverlayMeta(
+        phase=guess.phase,
+        exercise=guess.exercise or str(existing_w.get("exercise") or stem),
+        weight=str(existing_w.get("weight") or ""),
+        reps=str(existing_w.get("reps") or ""),
+        rpe=str(existing_w.get("rpe") or ""),
+        is_pr=bool(existing_w.get("is_pr", False)) or guess.phase == "pr_set",
+        confidence=guess.confidence,
+        ai_source=guess.ai_source,
+    )
+
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        assert proj is not None
+        if existing_ov_id is not None:
+            apply_timeline_edit(
+                session,
+                proj,
+                TimelineEditRequest(
+                    action="update_overlay",
+                    overlay_id=existing_ov_id,
+                    workout_meta=w_meta,
+                ),
+            )
+        else:
+            apply_timeline_edit(
+                session,
+                proj,
+                TimelineEditRequest(
+                    action="add_overlay",
+                    clip_id=clip_id,
+                    clip_offset_ms=300,
+                    overlay_kind="lower-third",
+                    overlay_title=guess.phase.upper(),
+                    workout_meta=w_meta,
+                ),
+            )
+    return await get_timeline(project_id, request)
+
+
+@router.get("/api/projects/{project_id}/otio", tags=["export"])
+async def get_project_live_otio(project_id: str, request: Request) -> dict[str, Any]:
+    with Session(request.app.state.engine) as session:
+        proj = session.get(Project, project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        if not proj.active_revision_id:
+            raise HTTPException(status_code=404, detail="Project has no active timeline revision yet")
+        rev = session.get(TimelineRevision, proj.active_revision_id)
+        assert rev is not None
+        clips = sorted(
+            session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev.id)).all(),
+            key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+        )
+        assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        assets_by_id = {a.id: a for a in assets}
+        overlays = list(session.exec(select(OverlayElement).where(OverlayElement.revision_id == rev.id)).all())
+        return build_otio_dict(
+            project=proj,
+            revision=rev,
+            clips=clips,
+            assets_by_id=assets_by_id,
+            overlays=overlays,
+        )
+
+
 @router.post("/api/projects/{project_id}/timeline/redo", tags=["timeline"])
 async def timeline_redo(project_id: str, request: Request) -> dict[str, Any]:
     with Session(request.app.state.engine) as session:
@@ -1169,6 +1787,19 @@ async def update_short(short_id: str, payload: ShortUpdateRequest, request: Requ
             raise HTTPException(status_code=400, detail="end_ms must be greater than start_ms")
         short.start_ms = new_start
         short.end_ms = new_end
+        if payload.media_asset_id is not None:
+            try:
+                kfs = json.loads(short.crop_keyframes_json or "[]")
+                if not isinstance(kfs, list):
+                    kfs = []
+            except Exception:  # noqa: BLE001
+                kfs = []
+            if kfs and isinstance(kfs[0], dict):
+                kfs[0]["asset_id"] = payload.media_asset_id
+                kfs[0]["time_ms"] = new_start
+            else:
+                kfs = [{"time_ms": new_start, "cx": 0.5, "cy": 0.45, "asset_id": payload.media_asset_id}]
+            short.crop_keyframes_json = json.dumps(kfs)
         session.add(short)
         session.commit()
         session.refresh(short)
@@ -1285,7 +1916,8 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
     default_delivery_dir = (settings.export_dir / project_id).resolve()
     pre_existing_relpaths: set[str] = set()
     if payload.output_dir:
-        delivery_dir = _validate_export_dir(payload.output_dir, settings)
+        with Session(request.app.state.engine) as session:
+            delivery_dir = _validate_export_dir(payload.output_dir, settings, session=session)
         if delivery_dir != default_delivery_dir and delivery_dir.exists() and delivery_dir.is_dir():
             pre_existing_relpaths = {
                 p.relative_to(delivery_dir).as_posix()
@@ -1368,9 +2000,11 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             normalize_language_code(payload.caption_language) if payload.caption_language != "auto" else primary_lang
         )
 
-        # Render overlay cards for active caption language
+        # Render overlay cards for active caption language (skip overlays bound to disabled clips)
+        enabled_clip_ids = {c.id for c in clips}
+        active_overlays = [ov for ov in overlays if ov.clip_id is None or ov.clip_id in enabled_clip_ids]
         overlay_png_specs: list[tuple[Path, int, int]] = []
-        for ov in overlays:
+        for ov in active_overlays:
             _svg_p, png_p = render_overlay_card_assets(
                 ov,
                 out_dir=delivery_dir / "overlays",
@@ -1651,14 +2285,14 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
                 sh_cues = slice_cues_for_window(cues, sh.start_ms, sh.end_ms)
                 sh_burn_ass: Path | None = None
                 if payload.burn_captions and sh_cues:
-                    sh_ass_path = subs_dir / f"short_{idx + 1}_{primary_lang}_9x16.ass"
+                    sh_ass_path = subs_dir / f"short_{idx + 1}_{active_caption_lang}_9x16.ass"
                     sh_ass_path.write_text(
                         build_ass_subtitles(
                             sh_cues,
                             width=1080,
                             height=1920,
                             theme=post_cfg.caption_theme,
-                            language=primary_lang,
+                            language=active_caption_lang,
                         ),
                         encoding="utf-8",
                     )
@@ -1869,12 +2503,17 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
     return _job_to_dto(completed)
 
 
-def _get_allowed_export_roots(settings: Any) -> list[Path]:
+def _get_allowed_export_roots(settings: Any, session: Session | None = None) -> list[Path]:
     raw = [
         settings.export_dir.resolve(),
         *(r.resolve() for r in getattr(settings, "export_roots", [])),
         *(r.resolve() for r in settings.media_roots),
     ]
+    if session is not None:
+        for sf in session.exec(select(SavedFolder).where(SavedFolder.kind == "export")).all():
+            p = Path(sf.path).resolve(strict=False)
+            if p.exists() and p.is_dir():
+                raw.append(p)
     deduped: list[Path] = []
     for p in raw:
         if p not in deduped:
@@ -1882,12 +2521,12 @@ def _get_allowed_export_roots(settings: Any) -> list[Path]:
     return deduped
 
 
-def _validate_export_dir(raw_path: str, settings: Any) -> Path:
+def _validate_export_dir(raw_path: str, settings: Any, session: Session | None = None) -> Path:
     raw_out = Path(raw_path)
     if ".." in raw_out.parts:
         raise HTTPException(status_code=403, detail="Export output_dir traversal '..' is forbidden")
     candidate = raw_out.resolve()
-    allowed_roots = _get_allowed_export_roots(settings)
+    allowed_roots = _get_allowed_export_roots(settings, session=session)
     if not any(candidate == root or candidate.is_relative_to(root) for root in allowed_roots):
         raise HTTPException(
             status_code=403,
@@ -1903,7 +2542,7 @@ def _resolve_project_delivery_dir(
     override_dir: str | None = None,
 ) -> Path:
     if override_dir:
-        return _validate_export_dir(override_dir, settings)
+        return _validate_export_dir(override_dir, settings, session=session)
     latest_export = session.exec(
         select(RenderJob)
         .where(
@@ -1917,7 +2556,7 @@ def _resolve_project_delivery_dir(
         try:
             saved_dir = json.loads(latest_export.result_json).get("delivery_dir")
             if isinstance(saved_dir, str) and saved_dir.strip():
-                return _validate_export_dir(saved_dir, settings)
+                return _validate_export_dir(saved_dir, settings, session=session)
         except Exception:  # noqa: BLE001
             pass
     return Path((settings.export_dir / project_id).resolve())
@@ -1935,9 +2574,7 @@ async def list_thumbnail_backends(request: Request) -> ThumbnailBackendsResponse
 
 @router.get("/api/thumbnails/presets", response_model=ThumbnailPresetsResponse, tags=["export"])
 async def list_thumbnail_presets(request: Request) -> ThumbnailPresetsResponse:
-    return ThumbnailPresetsResponse.model_validate(
-        build_thumbnail_presets_payload(request.app.state.settings.hf_home)
-    )
+    return ThumbnailPresetsResponse.model_validate(build_thumbnail_presets_payload(request.app.state.settings.hf_home))
 
 
 @router.get(
@@ -2078,9 +2715,7 @@ async def regenerate_thumbnail(
     requested_platforms: list[ThumbnailPlatformId] = (
         list(dict.fromkeys(payload.platforms)) if payload.platforms else [payload.platform]
     )
-    primary_platform: ThumbnailPlatformId = (
-        "youtube" if "youtube" in requested_platforms else requested_platforms[0]
-    )
+    primary_platform: ThumbnailPlatformId = "youtube" if "youtube" in requested_platforms else requested_platforms[0]
     primary_style = resolve_concrete_style(payload.style, platform=primary_platform, archetype=proj.archetype)
     primary_plat_spec = SOCIAL_PLATFORMS.get(primary_platform, SOCIAL_PLATFORMS["youtube"])
     transcript_snippet = " ".join(c.text for c in cues[:8])
@@ -2182,15 +2817,12 @@ async def regenerate_thumbnail(
                 backends = thumb_mod.detect_thumbnail_backends()
             if backends[resolved_backend]["available"]:
                 est_vram = 3.5 if resolved_backend == "sana_sprint" else 6.2
-                shared_prompt = (
-                    payload.prompt.strip()
-                    or (
-                        str(shared_concept["visual_prompt"])[:360]
-                        if shared_concept and shared_concept.get("visual_prompt")
-                        else (
-                            f"Cinematic {primary_plat_spec.label} thumbnail background for "
-                            f"{proj.archetype} ({primary_style}), dramatic lighting"
-                        )
+                shared_prompt = payload.prompt.strip() or (
+                    str(shared_concept["visual_prompt"])[:360]
+                    if shared_concept and shared_concept.get("visual_prompt")
+                    else (
+                        f"Cinematic {primary_plat_spec.label} thumbnail background for "
+                        f"{proj.archetype} ({primary_style}), dramatic lighting"
                     )
                 )
                 needed_orientations: list[str] = []
@@ -2443,14 +3075,16 @@ async def delete_project(
         if _unlink_scratch_if_confined(raw_p, scratch_root):
             deleted_scratch_files += 1
 
-    cand_dir = (scratch_root / "thumb_candidates" / project_id).resolve()
-    if cand_dir.is_relative_to(scratch_root) and cand_dir.is_dir():
-        deleted_scratch_files += sum(1 for f in cand_dir.rglob("*") if f.is_file())
-        shutil.rmtree(cand_dir)
+    for sub_cache in ("thumb_candidates", "clip_thumbs"):
+        cache_sub_dir = (scratch_root / sub_cache / project_id).resolve()
+        if cache_sub_dir.is_relative_to(scratch_root) and cache_sub_dir.is_dir():
+            deleted_scratch_files += sum(1 for f in cache_sub_dir.rglob("*") if f.is_file())
+            shutil.rmtree(cache_sub_dir)
 
     deleted_export_paths: list[str] = []
     if delete_exports:
-        allowed_roots = _get_allowed_export_roots(settings)
+        with Session(request.app.state.engine) as session:
+            allowed_roots = _get_allowed_export_roots(settings, session=session)
         default_dir = (export_root / project_id).resolve()
         if default_dir != export_root and default_dir.is_relative_to(export_root) and default_dir.is_dir():
             shutil.rmtree(default_dir)
@@ -2629,33 +3263,142 @@ async def delete_project_thumbnail(
 async def browse_export_directories(
     request: Request,
     parent: str | None = None,
+    explore: bool = False,
 ) -> ExportDirectoryBrowseResponse:
     settings = request.app.state.settings
     settings.export_dir.mkdir(parents=True, exist_ok=True)
-    allowed_roots = _get_allowed_export_roots(settings)
-    current_dir = _validate_export_dir(parent, settings) if parent else settings.export_dir.resolve()
+    with Session(request.app.state.engine) as session:
+        saved_export = list(session.exec(select(SavedFolder).where(SavedFolder.kind == "export")).all())
+        allowed_roots = _get_allowed_export_roots(settings, session=session)
+    if parent:
+        if explore and not settings.lan_mode:
+            try:
+                current_dir = media_explorer.validate_local_browsable_dir(parent)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        else:
+            current_dir = (
+                _validate_export_dir(parent, settings, session=None)
+                if not saved_export
+                else (_validate_export_dir_against(parent, allowed_roots))
+            )
+    else:
+        current_dir = settings.export_dir.resolve()
 
+    is_auth = any(current_dir == root or current_dir.is_relative_to(root) for root in allowed_roots)
     parent_dir: str | None = None
     if current_dir not in allowed_roots:
         cand_parent = current_dir.parent
-        if any(cand_parent == root or cand_parent.is_relative_to(root) for root in allowed_roots):
+        if explore and not settings.lan_mode:
+            if cand_parent != current_dir and not media_explorer.is_forbidden_system_path(cand_parent):
+                parent_dir = str(cand_parent)
+        elif any(cand_parent == root or cand_parent.is_relative_to(root) for root in allowed_roots):
             parent_dir = str(cand_parent)
 
     subdirs: list[ExportDirectoryItem] = []
     if current_dir.exists() and current_dir.is_dir():
-        for child in sorted(current_dir.iterdir(), key=lambda p: p.name.lower()):
+        try:
+            children = sorted(current_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            children = []
+        for child in children:
             if not child.is_dir() or child.name.startswith("."):
                 continue
-            resolved_child = child.resolve()
-            if any(resolved_child == root or resolved_child.is_relative_to(root) for root in allowed_roots):
+            resolved_child = child.resolve(strict=False)
+            if media_explorer.is_forbidden_system_path(resolved_child):
+                continue
+            if (explore and not settings.lan_mode) or any(
+                resolved_child == root or resolved_child.is_relative_to(root) for root in allowed_roots
+            ):
                 subdirs.append(ExportDirectoryItem(name=child.name, path=str(resolved_child)))
 
+    quick_places = media_explorer.discover_quick_places(settings, saved_export, kind="export")
+    backend = None if settings.lan_mode else media_explorer.detect_native_picker()
     return ExportDirectoryBrowseResponse(
         default_export_dir=str(settings.export_dir.resolve()),
         allowed_roots=[str(r) for r in allowed_roots],
         current_dir=str(current_dir),
         parent_dir=parent_dir,
         subdirectories=subdirs,
+        quick_places=[QuickPlaceItem(**p) for p in quick_places],
+        saved_roots=[_saved_folder_to_dto(s) for s in saved_export],
+        native_picker_available=backend is not None,
+        is_authorized=is_auth,
+    )
+
+
+def _validate_export_dir_against(raw_path: str, allowed_roots: list[Path]) -> Path:
+    raw_out = Path(raw_path)
+    if ".." in raw_out.parts:
+        raise HTTPException(status_code=403, detail="Export output_dir traversal '..' is forbidden")
+    candidate = raw_out.resolve()
+    if not any(candidate == root or candidate.is_relative_to(root) for root in allowed_roots):
+        raise HTTPException(
+            status_code=403,
+            detail="Export output_dir escapes allowlisted export/media directories",
+        )
+    return candidate
+
+
+@router.post("/api/exports/roots", response_model=SavedFolderResponse, status_code=201, tags=["export"])
+async def add_saved_export_root(payload: SavedFolderCreateRequest, request: Request) -> SavedFolderResponse:
+    if request.app.state.settings.lan_mode:
+        raise HTTPException(status_code=403, detail="Adding export folders is disabled in --lan mode")
+    try:
+        with Session(request.app.state.engine) as session:
+            sf = _persist_saved_folder(session, raw_path=payload.path, kind="export", label=payload.label)
+            return _saved_folder_to_dto(sf)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.delete("/api/exports/roots/{folder_id}", tags=["export"])
+async def delete_saved_export_root(folder_id: str, request: Request) -> dict[str, Any]:
+    if request.app.state.settings.lan_mode:
+        raise HTTPException(status_code=403, detail="Removing export folders is disabled in --lan mode")
+    with Session(request.app.state.engine) as session:
+        sf = session.get(SavedFolder, folder_id)
+        if not sf or sf.kind != "export":
+            raise HTTPException(status_code=404, detail="Saved export folder not found")
+        session.delete(sf)
+        session.commit()
+    return {"deleted": True, "id": folder_id}
+
+
+@router.post("/api/exports/pick-native", response_model=NativePickResponse, tags=["export"])
+async def pick_native_export_folder(payload: NativePickRequest, request: Request) -> NativePickResponse:
+    settings = request.app.state.settings
+    if settings.lan_mode:
+        raise HTTPException(status_code=403, detail="Native OS picker is disabled in --lan mode")
+    dialog_res = await media_explorer.pick_native_dialog("folder", initial_dir=payload.initial_dir)
+    if not dialog_res["available"] or dialog_res["cancelled"]:
+        return NativePickResponse(
+            available=bool(dialog_res["available"]),
+            cancelled=bool(dialog_res["cancelled"]),
+            backend=dialog_res["backend"],
+            detail=dialog_res.get("detail"),
+        )
+    raw_dir = dialog_res["paths"][0]
+    try:
+        resolved_dir = media_explorer.validate_local_browsable_dir(raw_dir)
+    except (PermissionError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    authorized_roots: list[str] = []
+    if payload.auto_authorize:
+        with Session(request.app.state.engine) as session:
+            sf = _persist_saved_folder(session, raw_path=resolved_dir, kind="export")
+            authorized_roots.append(sf.path)
+    return NativePickResponse(
+        available=True,
+        cancelled=False,
+        backend=dialog_res["backend"],
+        folder_path=str(resolved_dir),
+        authorized_roots=authorized_roots,
+        detail=dialog_res.get("detail"),
     )
 
 

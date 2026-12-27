@@ -15,16 +15,15 @@ def _ms_to_frames(ms: int, fps: int = 60) -> int:
     return max(0, int(round((ms / 1000.0) * fps)))
 
 
-def export_otio(
+def build_otio_dict(
     *,
     project: Project,
     revision: TimelineRevision,
     clips: list[TimelineClip],
     assets_by_id: dict[str, MediaAsset],
     overlays: list[OverlayElement],
-    out_path: Path,
-) -> Path:
-    """Export pure-Python OpenTimelineIO v1 JSON (`.otio`) preserving 60fps cuts, offsets, and markers."""
+) -> dict[str, Any]:
+    """Build pure-Python OpenTimelineIO v1 dict preserving 60fps cuts, labels, speed, offsets, and markers."""
     fps = revision.target_fps or 60
     otio_clips: list[dict[str, Any]] = []
     for clip in clips:
@@ -35,10 +34,12 @@ def export_otio(
         spd = max(0.25, float(getattr(clip, "speed", 1.0)))
         dur_frames = max(1, _ms_to_frames(int(round((clip.source_out_ms - clip.source_in_ms) / spd)), fps))
         start_frames = _ms_to_frames(clip.source_in_ms, fps)
+        clip_label = (getattr(clip, "label", "") or "").strip()
+        otio_name = f"{clip.track_name}_{clip_label}" if clip_label else f"{clip.track_name}_{clip.id[:8]}"
         otio_clips.append(
             {
                 "OTIO_SCHEMA": "Clip.2",
-                "name": f"{clip.track_name}_{clip.id[:8]}",
+                "name": otio_name[:120],
                 "source_range": {
                     "OTIO_SCHEMA": "TimeRange.1",
                     "start_time": {"OTIO_SCHEMA": "RationalTime.1", "value": start_frames, "rate": fps},
@@ -50,6 +51,7 @@ def export_otio(
                 },
                 "metadata": {
                     "videon": {
+                        "label": clip_label,
                         "zoom_scale": clip.zoom_scale,
                         "zoom_center_x": clip.zoom_center_x,
                         "zoom_center_y": clip.zoom_center_y,
@@ -80,7 +82,7 @@ def export_otio(
         for ov in overlays
     ]
 
-    doc = {
+    return {
         "OTIO_SCHEMA": "Timeline.1",
         "name": project.name,
         "global_start_time": {"OTIO_SCHEMA": "RationalTime.1", "value": 0, "rate": fps},
@@ -106,6 +108,25 @@ def export_otio(
             }
         },
     }
+
+
+def export_otio(
+    *,
+    project: Project,
+    revision: TimelineRevision,
+    clips: list[TimelineClip],
+    assets_by_id: dict[str, MediaAsset],
+    overlays: list[OverlayElement],
+    out_path: Path,
+) -> Path:
+    """Export pure-Python OpenTimelineIO v1 JSON (`.otio`) preserving 60fps cuts, offsets, and markers."""
+    doc = build_otio_dict(
+        project=project,
+        revision=revision,
+        clips=clips,
+        assets_by_id=assets_by_id,
+        overlays=overlays,
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
     return out_path
@@ -173,10 +194,12 @@ def export_fcpxml(
         spd = max(0.25, float(getattr(clip, "speed", 1.0)))
         dur_frames = max(1, _ms_to_frames(int(round((clip.source_out_ms - clip.source_in_ms) / spd)), fps))
         in_frames = _ms_to_frames(clip.source_in_ms, fps)
+        clip_label = (getattr(clip, "label", "") or "").strip()
+        fcpxml_name = f"{clip.track_name}_{clip_label}" if clip_label else f"{clip.track_name}_{clip.id[:8]}"
         ET.SubElement(
             spine,
             "asset-clip",
-            name=f"{clip.track_name}_{clip.id[:8]}",
+            name=fcpxml_name[:120],
             ref=asset_refs.get(clip.media_asset_id, "r2"),
             offset=f"{offset_frames}/{fps}s",
             start=f"{in_frames}/{fps}s",

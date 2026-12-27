@@ -14,10 +14,11 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from app.core.config import Settings
-from app.core.languages import get_language_spec, normalize_language_code
+from app.core.languages import WorkoutPhaseLiteral, get_language_spec, normalize_language_code
 from app.core.resilience import CircuitBreaker, ProviderError, retry_provider_call
 from app.core.security import sanitize_untrusted_text
 from app.recipes.registry import get_recipe_spec
+from app.vision.analyzer import classify_workout_segment_heuristic
 
 
 class LocalizedChapter(BaseModel):
@@ -81,6 +82,14 @@ class DirectorPlan(BaseModel):
     translated_cues: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
+class WorkoutSegmentGuess(BaseModel):
+    index: int
+    phase: WorkoutPhaseLiteral = "working_set"
+    exercise: str = ""
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    ai_source: str = "vision_llm"
+
+
 class LLMProvider(Protocol):
     async def list_models(self) -> list[str]: ...
     async def plan_edit(
@@ -112,6 +121,12 @@ class LLMProvider(Protocol):
         style: str = "auto",
         frame_image_path: Path | None = None,
     ) -> dict[str, Any]: ...
+    async def identify_workout_segments(
+        self,
+        *,
+        segments: list[dict[str, Any]],
+        language: str = "en",
+    ) -> list[WorkoutSegmentGuess]: ...
     async def unload(self) -> None: ...
 
 
@@ -706,6 +721,126 @@ class OllamaDirectorProvider:
             if self._allow_fallback:
                 return fallback
         return fallback
+
+    async def identify_workout_segments(
+        self,
+        *,
+        segments: list[dict[str, Any]],
+        language: str = "en",
+    ) -> list[WorkoutSegmentGuess]:
+        """Classify each workout segment (Stretching/Warm-Up/Working/PR/Cooldown/Setup) using CLIP vision + fallback."""
+        if not segments:
+            return []
+        energies = [float(s.get("peak_energy", 0.0) or 0.0) for s in segments]
+        max_e = max(energies) if energies else 0.0
+        sorted_e = sorted(energies)
+        med_e = sorted_e[len(sorted_e) // 2] if sorted_e else 0.0
+        total_n = len(segments)
+        guesses: dict[int, WorkoutSegmentGuess] = {}
+        for i, seg in enumerate(segments):
+            h = classify_workout_segment_heuristic(
+                index=i,
+                total_segments=total_n,
+                duration_ms=int(seg.get("duration_ms", 0) or 0),
+                peak_energy=float(seg.get("peak_energy", 0.0) or 0.0),
+                max_session_energy=max_e,
+                median_session_energy=med_e,
+                source_stem=str(seg.get("source_stem", "")),
+                language=language,
+            )
+            guesses[i] = WorkoutSegmentGuess(
+                index=i,
+                phase=h["phase"],
+                exercise=str(h["exercise"]),
+                confidence=float(h["confidence"]),
+                ai_source="heuristic",
+            )
+
+        try:
+            models = await self.list_models()
+        except Exception:  # noqa: BLE001
+            return [guesses[i] for i in range(total_n)]
+
+        model = self.select_model("gym-workout", models)
+        if not await self.model_supports_vision(model):
+            return [guesses[i] for i in range(total_n)]
+
+        self._last_model = model
+        lang_spec = get_language_spec(language)
+        valid_phases = {"stretching", "warmup", "working_set", "pr_set", "cooldown", "setup_rest"}
+
+        batch_size = 4
+        for start in range(0, total_n, batch_size):
+            batch = segments[start : start + batch_size]
+            b64_images: list[str] = []
+            meta_lines: list[str] = []
+            for local_idx, seg in enumerate(batch):
+                global_idx = start + local_idx
+                kf = seg.get("keyframe_path")
+                enc = _encode_image_b64(Path(kf)) if kf else None
+                if enc:
+                    b64_images.append(enc)
+                    meta_lines.append(
+                        f"- Image {len(b64_images) - 1} (segment index={global_idx}): "
+                        f"duration_s={int(seg.get('duration_ms', 0) or 0) / 1000.0:.1f}, "
+                        f"energy={float(seg.get('peak_energy', 0.0) or 0.0):.1f}, "
+                        f"filename_hint={sanitize_untrusted_text(str(seg.get('source_stem', '')))}"
+                    )
+            if not b64_images:
+                continue
+
+            prompt = (
+                f"Classify each gym workout video keyframe attached (in order). "
+                f"Write exercise names concisely in {lang_spec.label_en} ({lang_spec.code}).\n"
+                "Valid phases:\n"
+                "- stretching (static stretching, foam rolling, mobility drills, band work)\n"
+                "- warmup (empty bar, very light feeder set, dynamic warmup)\n"
+                "- working_set (active lifting set with load/machine/dumbbell/barbell)\n"
+                "- pr_set (heavy single / 1RM / max-effort grind)\n"
+                "- cooldown (post-workout decompression / walking it off)\n"
+                "- setup_rest (loading plates, sitting/resting, adjusting phone, walking by — NOT exercising)\n"
+                "Segments:\n" + "\n".join(meta_lines) + "\n"
+                'Return ONLY valid JSON: {"segments": [{"index": <int>, "phase": "<valid_phase>", '
+                '"exercise": "<short exercise name>", "confidence": <0..1>}]}.'
+            )
+            is_last_batch = start + batch_size >= total_n
+            try:
+                resp = await self._client.post(
+                    "/api/generate",
+                    json={
+                        "model": model,
+                        "prompt": prompt,
+                        "images": b64_images,
+                        "format": "json",
+                        "stream": False,
+                        "think": False,
+                        "keep_alive": 0 if is_last_batch else "30s",
+                        "options": {"temperature": 0.15, "num_predict": 512},
+                    },
+                )
+                resp.raise_for_status()
+                parsed = json.loads(_clean_json_text(resp.json().get("response", "{}")))
+                raw_items = parsed.get("segments") if isinstance(parsed, dict) else None
+                if isinstance(raw_items, list):
+                    for item in raw_items:
+                        if not isinstance(item, dict):
+                            continue
+                        gi = int(item.get("index", -1))
+                        ph = str(item.get("phase", "")).strip().lower()
+                        ex = str(item.get("exercise", "")).strip()[:80]
+                        if gi in guesses and ph in valid_phases:
+                            conf = max(0.0, min(1.0, float(item.get("confidence", 0.85))))
+                            guesses[gi] = WorkoutSegmentGuess(
+                                index=gi,
+                                phase=ph,  # type: ignore[arg-type]
+                                exercise=ex or guesses[gi].exercise,
+                                confidence=conf,
+                                ai_source="vision_llm",
+                            )
+            except Exception:  # noqa: BLE001
+                continue
+
+        return [guesses[i] for i in range(total_n)]
 
     async def unload(self) -> None:
         if not self._last_model:

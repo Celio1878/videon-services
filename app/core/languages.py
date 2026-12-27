@@ -10,6 +10,7 @@ LanguageCodeLiteral = Literal["en", "pt-BR", "es", "de", "zh", "fr", "it"]
 LanguageHintLiteral = Literal["auto", "en", "pt-BR", "es", "de", "zh", "fr", "it"]
 AdrDubLanguageLiteral = Literal["off", "en", "pt-BR", "es", "de", "zh", "fr", "it"]
 AdrDubModeLiteral = Literal["replace_voice", "voiceover_duck", "multi_track"]
+WorkoutPhaseLiteral = Literal["stretching", "warmup", "working_set", "pr_set", "cooldown", "setup_rest"]
 
 SUPPORTED_LANGUAGE_CODES: tuple[LanguageCodeLiteral, ...] = (
     "en",
@@ -42,6 +43,11 @@ class LanguageSpec:
     filler_tokens: frozenset[str]
     set_prefix: str
     step_prefix: str
+    stretching_prefix: str
+    warmup_prefix: str
+    cooldown_prefix: str
+    setup_rest_label: str
+    default_exercise_by_phase: dict[str, str]
     timelapse_label: str
     live_session_label: str
     stt_prompt_prefix: str
@@ -63,6 +69,18 @@ LANGUAGE_REGISTRY: dict[str, LanguageSpec] = {
         filler_tokens=EN_FILLERS,
         set_prefix="SET",
         step_prefix="STEP",
+        stretching_prefix="STRETCHING",
+        warmup_prefix="WARM-UP",
+        cooldown_prefix="COOLDOWN",
+        setup_rest_label="SETUP / REST",
+        default_exercise_by_phase={
+            "stretching": "Mobility / Stretch",
+            "warmup": "Warm-Up",
+            "working_set": "Working Set",
+            "pr_set": "PR Attempt",
+            "cooldown": "Cooldown",
+            "setup_rest": "Setup / Rest",
+        },
         timelapse_label="Timelapse",
         live_session_label="Live Session · Music-Safe Master",
         stt_prompt_prefix="English technical and creator commentary transcript",
@@ -82,6 +100,18 @@ LANGUAGE_REGISTRY: dict[str, LanguageSpec] = {
         filler_tokens=frozenset({"é", "tipo", "hã", "ahm", "eh", "né", "então"}),
         set_prefix="SÉRIE",
         step_prefix="PASSO",
+        stretching_prefix="ALONGAMENTO",
+        warmup_prefix="AQUECIMENTO",
+        cooldown_prefix="VOLTA À CALMA",
+        setup_rest_label="PREPARO / DESCANSO",
+        default_exercise_by_phase={
+            "stretching": "Mobilidade / Alongamento",
+            "warmup": "Aquecimento",
+            "working_set": "Série Principal",
+            "pr_set": "Tentativa de PR",
+            "cooldown": "Volta à Calma",
+            "setup_rest": "Preparo / Descanso",
+        },
         timelapse_label="Timelapse",
         live_session_label="Sessão ao Vivo · Master Musical",
         stt_prompt_prefix="Transcrição em português brasileiro com termos técnicos",
@@ -101,6 +131,18 @@ LANGUAGE_REGISTRY: dict[str, LanguageSpec] = {
         filler_tokens=frozenset({"eh", "este", "pues", "bueno", "o sea", "mm"}),
         set_prefix="SERIE",
         step_prefix="PASO",
+        stretching_prefix="ESTIRAMIENTO",
+        warmup_prefix="CALENTAMIENTO",
+        cooldown_prefix="ENFRIAMIENTO",
+        setup_rest_label="PREPARACIÓN",
+        default_exercise_by_phase={
+            "stretching": "Movilidad / Estiramiento",
+            "warmup": "Calentamiento",
+            "working_set": "Serie Efectiva",
+            "pr_set": "Intento de PR",
+            "cooldown": "Enfriamiento",
+            "setup_rest": "Preparación",
+        },
         timelapse_label="Cámara rápida",
         live_session_label="Sesión en Vivo · Master Musical",
         stt_prompt_prefix="Transcripción en español con términos técnicos",
@@ -120,6 +162,18 @@ LANGUAGE_REGISTRY: dict[str, LanguageSpec] = {
         filler_tokens=frozenset({"äh", "ähm", "hm", "also", "halt", "quasi"}),
         set_prefix="SATZ",
         step_prefix="SCHRITT",
+        stretching_prefix="DEHNEN",
+        warmup_prefix="AUFWÄRMEN",
+        cooldown_prefix="COOLDOWN",
+        setup_rest_label="VORBEREITUNG",
+        default_exercise_by_phase={
+            "stretching": "Mobilität / Dehnen",
+            "warmup": "Aufwärmen",
+            "working_set": "Arbeitssatz",
+            "pr_set": "PR-Versuch",
+            "cooldown": "Cooldown",
+            "setup_rest": "Vorbereitung",
+        },
         timelapse_label="Zeitraffer",
         live_session_label="Live-Session · Musik-Master",
         stt_prompt_prefix="Deutsches Transkript mit englischen Fachbegriffen",
@@ -139,6 +193,18 @@ LANGUAGE_REGISTRY: dict[str, LanguageSpec] = {
         filler_tokens=frozenset({"呃", "嗯", "那个", "就是", "然后"}),
         set_prefix="第",
         step_prefix="步骤",
+        stretching_prefix="拉伸",
+        warmup_prefix="热身",
+        cooldown_prefix="放松",
+        setup_rest_label="准备 / 休息",
+        default_exercise_by_phase={
+            "stretching": "拉伸放松",
+            "warmup": "热身组",
+            "working_set": "正式组",
+            "pr_set": "PR 挑战",
+            "cooldown": "整理放松",
+            "setup_rest": "准备 / 休息",
+        },
         timelapse_label="延时",
         live_session_label="现场演奏 · 音乐母带",
         stt_prompt_prefix="简体中文技术与创作解说字幕，保留英文术语",
@@ -158,6 +224,18 @@ LANGUAGE_REGISTRY: dict[str, LanguageSpec] = {
         filler_tokens=frozenset({"euh", "ben", "bah", "du coup", "genre"}),
         set_prefix="SÉRIE",
         step_prefix="ÉTAPE",
+        stretching_prefix="ÉTIREMENT",
+        warmup_prefix="ÉCHAUFFEMENT",
+        cooldown_prefix="RETOUR AU CALME",
+        setup_rest_label="PRÉPARATION",
+        default_exercise_by_phase={
+            "stretching": "Mobilité / Étirement",
+            "warmup": "Échauffement",
+            "working_set": "Série de Travail",
+            "pr_set": "Tentative de PR",
+            "cooldown": "Retour au Calme",
+            "setup_rest": "Préparation",
+        },
         timelapse_label="Accéléré",
         live_session_label="Session Live · Master Musical",
         stt_prompt_prefix="Transcription en français avec termes techniques",
@@ -177,6 +255,18 @@ LANGUAGE_REGISTRY: dict[str, LanguageSpec] = {
         filler_tokens=frozenset({"ehm", "cioè", "tipo", "allora", "insomma"}),
         set_prefix="SERIE",
         step_prefix="PASSO",
+        stretching_prefix="STRETCHING",
+        warmup_prefix="RISCALDAMENTO",
+        cooldown_prefix="DEFATICAMENTO",
+        setup_rest_label="PREPARAZIONE",
+        default_exercise_by_phase={
+            "stretching": "Mobilità / Stretching",
+            "warmup": "Riscaldamento",
+            "working_set": "Serie Allenante",
+            "pr_set": "Tentativo di PR",
+            "cooldown": "Defaticamento",
+            "setup_rest": "Preparazione",
+        },
         timelapse_label="Timelapse",
         live_session_label="Sessione Live · Master Musicale",
         stt_prompt_prefix="Trascrizione in italiano con termini tecnici",
@@ -261,6 +351,74 @@ def format_step_title(step_idx: int, language: str = "en") -> str:
     """Format a maintenance step card title (`STEP 01`, `PASSO 01`, `SCHRITT 01`, `步骤 01`, etc.)."""
     spec = get_language_spec(language)
     return f"{spec.step_prefix} {step_idx:02d}"
+
+
+_GENERIC_CAMERA_STEM_RE = re.compile(
+    r"^(?:img|vid|mov|dsc|dsci|mvi|pxl|c|gx|gh|gp|clip|rec|video|movie|dcim|dji|sam|shot)[_\-\s]*\d[\d_\-\s]*$"
+    r"|^\d{6,}(?:[_\-\s]+\d+)*$",
+    re.IGNORECASE,
+)
+
+
+def is_generic_camera_stem(stem: str) -> bool:
+    """Return True for raw camera identifiers like `IMG_4821`, `VID_20261226_1020`, `DSC_0012`, `C0041`."""
+    raw = (stem or "").strip()
+    if not raw:
+        return True
+    return bool(_GENERIC_CAMERA_STEM_RE.match(raw))
+
+
+def sanitize_workout_exercise_stem(stem: str, phase: str = "working_set", language: str = "en") -> str:
+    """Return a humanized exercise/stretch label or a localized phase fallback for generic camera stems."""
+    if is_generic_camera_stem(stem):
+        spec = get_language_spec(language)
+        return spec.default_exercise_by_phase.get(phase, spec.default_exercise_by_phase["working_set"])
+    return humanize_media_stem(stem)
+
+
+def format_workout_phase_title(
+    phase: str,
+    phase_idx: int = 1,
+    phase_total: int = 1,
+    language: str = "en",
+) -> str:
+    """Format a localized workout HUD badge keeping `SET 01..N` strictly for working/PR sets."""
+    spec = get_language_spec(language)
+    if phase in ("working_set", "pr_set"):
+        return format_set_title(max(1, phase_idx), language)
+    if phase == "warmup":
+        return spec.warmup_prefix if phase_total <= 1 else f"{spec.warmup_prefix} {max(1, phase_idx):02d}"
+    if phase == "stretching":
+        return spec.stretching_prefix if phase_total <= 1 else f"{spec.stretching_prefix} {max(1, phase_idx):02d}"
+    if phase == "cooldown":
+        return spec.cooldown_prefix if phase_total <= 1 else f"{spec.cooldown_prefix} {max(1, phase_idx):02d}"
+    if phase == "setup_rest":
+        return spec.setup_rest_label
+    return format_set_title(max(1, phase_idx), language)
+
+
+def is_auto_generated_phase_title(title: str) -> bool:
+    """Return True when `title` matches any auto-generated 7-language SET/STEP/phase badge."""
+    t = (title or "").strip().upper()
+    if not t:
+        return True
+    if re.match(r"^第\s*\d+\s*组$", t):
+        return True
+    for spec in LANGUAGE_REGISTRY.values():
+        prefixes = (
+            spec.set_prefix,
+            spec.step_prefix,
+            spec.stretching_prefix,
+            spec.warmup_prefix,
+            spec.cooldown_prefix,
+        )
+        for p in prefixes:
+            pu = p.upper()
+            if t == pu or re.match(rf"^{re.escape(pu)}\s+\d{{1,3}}$", t):
+                return True
+        if t == spec.setup_rest_label.upper():
+            return True
+    return False
 
 
 def humanize_media_stem(stem: str) -> str:

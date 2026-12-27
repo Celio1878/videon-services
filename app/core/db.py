@@ -66,6 +66,7 @@ _MEDIAASSET_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
 _TIMELINECLIP_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("speed", "FLOAT NOT NULL DEFAULT 1.0"),
     ("transition_type", "VARCHAR NOT NULL DEFAULT 'cut'"),
+    ("label", "VARCHAR NOT NULL DEFAULT ''"),
 )
 
 
@@ -78,13 +79,14 @@ _PROJECT_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 
-_CAPTIONCUE_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
-    ("translations_json", "VARCHAR NOT NULL DEFAULT '{}'"),
-)
+_CAPTIONCUE_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (("translations_json", "VARCHAR NOT NULL DEFAULT '{}'"),)
 
 
 _OVERLAYELEMENT_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("translations_json", "VARCHAR NOT NULL DEFAULT '{}'"),
+    ("clip_id", "VARCHAR"),
+    ("clip_offset_ms", "INTEGER"),
+    ("auto_number", "BOOLEAN NOT NULL DEFAULT 0"),
 )
 
 

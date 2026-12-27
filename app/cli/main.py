@@ -144,9 +144,7 @@ def models(
             if json_out:
                 typer.echo(json.dumps(dl_result, indent=2))
             else:
-                typer.echo(
-                    f"Thumbnail model '{thumbnail}' cached: {dl_result['cached']} ({dl_result['snapshot_dir']})"
-                )
+                typer.echo(f"Thumbnail model '{thumbnail}' cached: {dl_result['cached']} ({dl_result['snapshot_dir']})")
             return
         targets = [part.strip() for part in lang.split(",") if part.strip()]
         result = download_piper_models(cfg, targets)

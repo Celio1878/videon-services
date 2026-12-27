@@ -9,13 +9,15 @@ from typing import Any
 from sqlmodel import Session, select
 
 from app.core.languages import (
-    format_set_title,
     format_step_title,
+    format_workout_phase_title,
     get_language_spec,
     humanize_media_stem,
     is_cjk_language,
     normalize_language_code,
+    sanitize_workout_exercise_stem,
 )
+from app.graphics.renderer import format_workout_overlay_body
 from app.llm.ollama import DirectorPlan
 from app.models.schema import (
     CaptionCue,
@@ -30,7 +32,12 @@ from app.models.schema import (
 )
 from app.recipes.registry import get_recipe_spec
 from app.stt.provider import STTResult
-from app.vision.analyzer import ActiveSetWindow, VisionAnalysisResult, choose_pip_corner
+from app.vision.analyzer import (
+    ActiveSetWindow,
+    VisionAnalysisResult,
+    choose_pip_corner,
+    classify_workout_segment_heuristic,
+)
 
 
 def _format_srt_time(ms: int) -> str:
@@ -230,6 +237,67 @@ def _build_maintenance_segments_for_asset(
     return segments or [(0, a_dur, 1.0, 1.0, 0.5, 0.5, "cut")], rest_gaps
 
 
+def collect_workout_candidate_windows(
+    *,
+    video_assets: list[MediaAsset],
+    primary_asset: MediaAsset,
+    vision: VisionAnalysisResult,
+    vision_by_asset_id: dict[str, VisionAnalysisResult] | None = None,
+    workout_lead_in_ms: int = 1500,
+    workout_rack_out_ms: int = 1000,
+) -> list[tuple[MediaAsset, int, int, ActiveSetWindow, list[tuple[int, int]]]]:
+    """Compute padded workout active-set windows and rest gaps per video asset."""
+    out: list[tuple[MediaAsset, int, int, ActiveSetWindow, list[tuple[int, int]]]] = []
+    for asset in video_assets:
+        a_dur = asset.duration_ms if asset.duration_ms > 0 else 30_000
+        a_vis = (vision_by_asset_id or {}).get(asset.id) or (
+            vision if asset.id == primary_asset.id else VisionAnalysisResult()
+        )
+        raw_windows = list(a_vis.active_sets)
+        if not raw_windows:
+            lead = min(workout_lead_in_ms, a_dur // 8) if a_dur >= 6000 else 0
+            tail = min(workout_rack_out_ms, a_dur // 10) if a_dur >= 6000 else 0
+            raw_windows = [
+                ActiveSetWindow(
+                    start_ms=lead,
+                    end_ms=max(lead + 1000, a_dur - tail),
+                    peak_energy=10.0,
+                    subject_cx=0.5,
+                    subject_cy=0.45,
+                )
+            ]
+
+        padded: list[tuple[int, int, ActiveSetWindow]] = []
+        for win in raw_windows:
+            if win.start_ms >= a_dur:
+                continue
+            s_in = max(0, win.start_ms - workout_lead_in_ms)
+            s_out = min(a_dur, win.end_ms + workout_rack_out_ms)
+            if s_out - s_in < 350 and a_dur >= 350:
+                continue
+            if padded and s_in <= padded[-1][1]:
+                prev_in, prev_out, prev_w = padded[-1]
+                best_w = win if win.peak_energy > prev_w.peak_energy else prev_w
+                padded[-1] = (prev_in, max(prev_out, s_out), best_w)
+            else:
+                padded.append((s_in, s_out, win))
+        if not padded:
+            padded = [(0, a_dur, ActiveSetWindow(0, a_dur, 10.0, 0.5, 0.45))]
+
+        gaps: list[tuple[int, int]] = []
+        gap_cursor = 0
+        for s_in, s_out, _w in padded:
+            if s_in - gap_cursor >= 1000:
+                gaps.append((gap_cursor, s_in))
+            gap_cursor = max(gap_cursor, s_out)
+        if a_dur - gap_cursor >= 1000:
+            gaps.append((gap_cursor, a_dur))
+
+        for idx_p, (s_in, s_out, win) in enumerate(padded):
+            out.append((asset, s_in, s_out, win, gaps if idx_p == 0 else []))
+    return out
+
+
 def build_archetype_rough_cut(
     session: Session,
     *,
@@ -239,6 +307,9 @@ def build_archetype_rough_cut(
     vision: VisionAnalysisResult,
     plan: DirectorPlan,
     vision_by_asset_id: dict[str, VisionAnalysisResult] | None = None,
+    workout_lead_in_ms: int = 1500,
+    workout_rack_out_ms: int = 1000,
+    workout_identifications: list[Any] | None = None,
 ) -> tuple[TimelineRevision, dict[str, Any]]:
     """Assemble an editable TimelineRevision, TranscriptWords, CaptionCues, Overlays, and 9:16 Shorts."""
     spec = get_recipe_spec(project.archetype)
@@ -324,95 +395,121 @@ def build_archetype_rough_cut(
         for c in cuts
         if c.accepted and (c.media_asset_id is None or c.media_asset_id == primary_asset.id)
     ]
-    gym_assembled_sets: list[tuple[int, MediaAsset, int, int, int, ActiveSetWindow]] = []
-    maintenance_steps: list[tuple[int, MediaAsset, int, int, int, float]] = []
+    gym_assembled_sets: list[tuple[int, MediaAsset, int, int, int, ActiveSetWindow, TimelineClip, dict[str, Any]]] = []
+    maintenance_steps: list[tuple[int, MediaAsset, int, int, int, float, TimelineClip]] = []
     t_assembled_ms = duration_ms
 
+    primary_ov_lang = (
+        normalize_language_code(project.primary_language)
+        if project.primary_language and project.primary_language != "auto"
+        else normalize_language_code(stt.language)
+    )
+
     if project.archetype == "gym-workout":
+        candidates = collect_workout_candidate_windows(
+            video_assets=video_assets,
+            primary_asset=primary_asset,
+            vision=vision,
+            vision_by_asset_id=vision_by_asset_id,
+            workout_lead_in_ms=workout_lead_in_ms,
+            workout_rack_out_ms=workout_rack_out_ms,
+        )
+        energies = [c[3].peak_energy for c in candidates]
+        max_e = max(energies) if energies else 0.0
+        sorted_e = sorted(energies)
+        med_e = sorted_e[len(sorted_e) // 2] if sorted_e else 0.0
+
+        # Resolve per-segment phase & exercise identification
+        ident_map: dict[int, dict[str, Any]] = {}
+        if workout_identifications:
+            for item in workout_identifications:
+                idx_val = int(getattr(item, "index", -1) if not isinstance(item, dict) else item.get("index", -1))
+                if idx_val >= 0:
+                    ident_map[idx_val] = {
+                        "phase": str(
+                            getattr(item, "phase", "working_set")
+                            if not isinstance(item, dict)
+                            else item.get("phase", "working_set")
+                        ),
+                        "exercise": str(
+                            getattr(item, "exercise", "") if not isinstance(item, dict) else item.get("exercise", "")
+                        ),
+                        "confidence": float(
+                            getattr(item, "confidence", 0.85)
+                            if not isinstance(item, dict)
+                            else item.get("confidence", 0.85)
+                        ),
+                        "ai_source": str(
+                            getattr(item, "ai_source", "vision_llm")
+                            if not isinstance(item, dict)
+                            else item.get("ai_source", "vision_llm")
+                        ),
+                    }
+
+        resolved_metas: list[dict[str, Any]] = []
+        for idx_c, (asset, s_in, s_out, win, _gaps) in enumerate(candidates):
+            if idx_c in ident_map:
+                m = dict(ident_map[idx_c])
+            else:
+                m = classify_workout_segment_heuristic(
+                    index=idx_c,
+                    total_segments=len(candidates),
+                    duration_ms=max(0, s_out - s_in),
+                    peak_energy=win.peak_energy,
+                    max_session_energy=max_e,
+                    median_session_energy=med_e,
+                    source_stem=Path(asset.source_path).stem,
+                    language=primary_ov_lang,
+                )
+            if not m.get("exercise"):
+                m["exercise"] = sanitize_workout_exercise_stem(
+                    Path(asset.source_path).stem,
+                    phase=str(m.get("phase") or "working_set"),
+                    language=primary_ov_lang,
+                )
+            resolved_metas.append(m)
+
+        # Safety guard: if every segment was flagged setup_rest, keep highest-energy clip enabled
+        enabled_flags = [m["phase"] != "setup_rest" for m in resolved_metas]
+        if resolved_metas and not any(enabled_flags):
+            best_idx = max(range(len(candidates)), key=lambda i: candidates[i][3].peak_energy)
+            enabled_flags[best_idx] = True
+
         t_cursor = 0
-        set_counter = 0
-        for asset in video_assets:
-            a_dur = asset.duration_ms if asset.duration_ms > 0 else 30_000
-            a_vis = (vision_by_asset_id or {}).get(asset.id) or (
-                vision if asset.id == primary_asset.id else VisionAnalysisResult()
-            )
-            raw_windows = list(a_vis.active_sets)
-            if not raw_windows:
-                lead = min(1500, a_dur // 8) if a_dur >= 6000 else 0
-                tail = min(1000, a_dur // 10) if a_dur >= 6000 else 0
-                raw_windows = [
-                    ActiveSetWindow(
-                        start_ms=lead,
-                        end_ms=max(lead + 1000, a_dur - tail),
-                        peak_energy=10.0,
-                        subject_cx=0.5,
-                        subject_cy=0.45,
-                    )
-                ]
-
-            padded: list[tuple[int, int, ActiveSetWindow]] = []
-            for win in raw_windows:
-                if win.start_ms >= a_dur:
-                    continue
-                s_in = max(0, win.start_ms - 1500)
-                s_out = min(a_dur, win.end_ms + 1000)
-                if s_out - s_in < 350 and a_dur >= 350:
-                    continue
-                if padded and s_in <= padded[-1][1]:
-                    prev_in, prev_out, prev_w = padded[-1]
-                    best_w = win if win.peak_energy > prev_w.peak_energy else prev_w
-                    padded[-1] = (prev_in, max(prev_out, s_out), best_w)
-                else:
-                    padded.append((s_in, s_out, win))
-            if not padded:
-                padded = [(0, a_dur, ActiveSetWindow(0, a_dur, 10.0, 0.5, 0.45))]
-
-            gap_cursor = 0
-            for s_in, s_out, _w in padded:
-                if s_in - gap_cursor >= 1000:
-                    session.add(
-                        CutDecision(
-                            revision_id=rev.id,
-                            media_asset_id=asset.id,
-                            reason="rest_gap",
-                            start_ms=gap_cursor,
-                            end_ms=s_in,
-                            accepted=True,
-                            confidence=0.89,
-                        )
-                    )
-                gap_cursor = max(gap_cursor, s_out)
-            if a_dur - gap_cursor >= 1000:
+        for idx_c, (asset, s_in, s_out, win, gaps) in enumerate(candidates):
+            for g_s, g_e in gaps:
                 session.add(
                     CutDecision(
                         revision_id=rev.id,
                         media_asset_id=asset.id,
                         reason="rest_gap",
-                        start_ms=gap_cursor,
-                        end_ms=a_dur,
+                        start_ms=g_s,
+                        end_ms=g_e,
                         accepted=True,
                         confidence=0.89,
                     )
                 )
-
-            for s_in, s_out, win in padded:
-                set_counter += 1
-                zoom = 1.10 if win.peak_energy >= 12.0 else (1.08 if set_counter % 2 == 1 else 1.06)
-                session.add(
-                    TimelineClip(
-                        revision_id=rev.id,
-                        media_asset_id=asset.id,
-                        track_name="V1",
-                        source_in_ms=s_in,
-                        source_out_ms=s_out,
-                        timeline_start_ms=t_cursor,
-                        zoom_scale=zoom,
-                        zoom_center_x=win.subject_cx,
-                        zoom_center_y=win.subject_cy,
-                        crossfade_ms=20,
-                    )
-                )
-                gym_assembled_sets.append((set_counter, asset, s_in, s_out, t_cursor, win))
+            meta_seg = resolved_metas[idx_c]
+            is_enabled = enabled_flags[idx_c]
+            zoom = 1.10 if win.peak_energy >= 12.0 else (1.08 if idx_c % 2 == 0 else 1.06)
+            clip_obj = TimelineClip(
+                revision_id=rev.id,
+                media_asset_id=asset.id,
+                track_name="V1",
+                source_in_ms=s_in,
+                source_out_ms=s_out,
+                timeline_start_ms=t_cursor,
+                zoom_scale=zoom,
+                zoom_center_x=win.subject_cx,
+                zoom_center_y=win.subject_cy,
+                crossfade_ms=20,
+                label=str(meta_seg["exercise"])[:100],
+                enabled=is_enabled,
+            )
+            session.add(clip_obj)
+            session.flush()
+            gym_assembled_sets.append((idx_c + 1, asset, s_in, s_out, t_cursor, win, clip_obj, meta_seg))
+            if is_enabled:
                 t_cursor += max(0, s_out - s_in)
         t_assembled_ms = max(1000, t_cursor)
 
@@ -498,24 +595,25 @@ def build_archetype_rough_cut(
                 )
             for s_in, s_out, spd, zoom, cx, cy, tr_type in segs:
                 step_counter += 1
-                session.add(
-                    TimelineClip(
-                        revision_id=rev.id,
-                        media_asset_id=asset.id,
-                        track_name="V1",
-                        source_in_ms=s_in,
-                        source_out_ms=s_out,
-                        timeline_start_ms=t_cursor,
-                        zoom_scale=zoom,
-                        zoom_center_x=cx,
-                        zoom_center_y=cy,
-                        pip_corner="bottom-right",
-                        speed=spd,
-                        transition_type=tr_type,
-                        crossfade_ms=300 if tr_type == "crossfade" else 20,
-                    )
+                step_clip = TimelineClip(
+                    revision_id=rev.id,
+                    media_asset_id=asset.id,
+                    track_name="V1",
+                    source_in_ms=s_in,
+                    source_out_ms=s_out,
+                    timeline_start_ms=t_cursor,
+                    zoom_scale=zoom,
+                    zoom_center_x=cx,
+                    zoom_center_y=cy,
+                    pip_corner="bottom-right",
+                    speed=spd,
+                    transition_type=tr_type,
+                    crossfade_ms=300 if tr_type == "crossfade" else 20,
+                    label=humanize_media_stem(Path(asset.source_path).stem)[:100],
                 )
-                maintenance_steps.append((step_counter, asset, s_in, s_out, t_cursor, spd))
+                session.add(step_clip)
+                session.flush()
+                maintenance_steps.append((step_counter, asset, s_in, s_out, t_cursor, spd, step_clip))
                 t_cursor += max(100, int(round(max(1, s_out - s_in) / max(0.25, spd))))
         t_assembled_ms = max(1000, t_cursor)
 
@@ -692,20 +790,51 @@ def build_archetype_rough_cut(
         session.add(cue)
         cues.append(cue)
 
-    # 5. Overlays (SET cards humanized & localized, STEP cards, minimal music title card, code/chapter cards)
+    # 5. Overlays (clip-linked workout phase cards, STEP cards, minimal music title card, code/chapter cards)
     primary_ov_lang = (
         normalize_language_code(project.primary_language)
         if project.primary_language and project.primary_language != "auto"
         else source_lang
     )
     if project.archetype == "gym-workout" and gym_assembled_sets:
-        for set_idx, asset, s_in, s_out, t_start, _win in gym_assembled_sets:
+        # Working sets & PR sets share one sequential SET 01..N counter; stretching/warm-ups/cooldowns count separately
+        def _phase_bucket(ph: str) -> str:
+            return "set" if ph in ("working_set", "pr_set") else ph
+
+        phase_totals: dict[str, int] = {}
+        for _idx, _a, _si, _so, _ts, _w, c_obj, m_seg in gym_assembled_sets:
+            if not c_obj.enabled:
+                continue
+            b = _phase_bucket(str(m_seg["phase"]))
+            phase_totals[b] = phase_totals.get(b, 0) + 1
+
+        phase_seen: dict[str, int] = {}
+        for _idx, _asset, s_in, s_out, t_start, _win, clip_obj, meta_seg in gym_assembled_sets:
+            ph = str(meta_seg["phase"])
+            b = _phase_bucket(ph)
+            if clip_obj.enabled:
+                phase_seen[b] = phase_seen.get(b, 0) + 1
+                p_idx = phase_seen[b]
+                p_total = phase_totals.get(b, 1)
+            else:
+                p_idx = 1
+                p_total = 1
             clip_dur = max(1000, s_out - s_in)
             ov_s = t_start + 300
             ov_e = min(t_start + 3800, t_start + max(800, clip_dur - 200))
-            clean_body = humanize_media_stem(Path(asset.source_path).stem)
+            workout_dict = {
+                "phase": ph,
+                "exercise": str(meta_seg["exercise"])[:100],
+                "weight": "",
+                "reps": "",
+                "rpe": "",
+                "is_pr": ph == "pr_set",
+                "confidence": float(meta_seg.get("confidence", 0.85)),
+                "ai_source": str(meta_seg.get("ai_source", "heuristic")),
+            }
+            body_text = format_workout_overlay_body(workout_dict, fallback_body=str(meta_seg["exercise"]))
             ov_translations = {
-                tl: {"title": format_set_title(set_idx, tl), "body": clean_body}
+                tl: {"title": format_workout_phase_title(ph, p_idx, p_total, tl), "body": body_text}
                 for tl in dict.fromkeys([primary_ov_lang, *target_langs])
             }
             session.add(
@@ -714,13 +843,16 @@ def build_archetype_rough_cut(
                     kind="lower-third",
                     start_ms=ov_s,
                     end_ms=max(ov_s + 500, ov_e),
-                    title=format_set_title(set_idx, primary_ov_lang),
-                    payload_json=json.dumps({"body": clean_body}, ensure_ascii=False),
+                    title=format_workout_phase_title(ph, p_idx, p_total, primary_ov_lang),
+                    payload_json=json.dumps({"body": body_text, "workout": workout_dict}, ensure_ascii=False),
                     translations_json=json.dumps(ov_translations, ensure_ascii=False),
+                    clip_id=clip_obj.id,
+                    clip_offset_ms=300,
+                    auto_number=True,
                 )
             )
     elif project.archetype == "maintenance" and maintenance_steps:
-        for step_idx, asset, s_in, s_out, t_start, spd in maintenance_steps[:12]:
+        for step_idx, asset, s_in, s_out, t_start, spd, step_clip in maintenance_steps[:12]:
             eff_dur = max(1000, int(round((s_out - s_in) / max(0.25, spd))))
             ov_s = t_start + 300
             ov_e = min(t_start + 3800, t_start + max(800, eff_dur - 200))
@@ -755,6 +887,9 @@ def build_archetype_rough_cut(
                     title=format_step_title(step_idx, primary_ov_lang),
                     payload_json=json.dumps({"body": label[:100]}, ensure_ascii=False),
                     translations_json=json.dumps(ov_translations, ensure_ascii=False),
+                    clip_id=step_clip.id,
+                    clip_offset_ms=300,
+                    auto_number=True,
                 )
             )
     elif project.archetype == "music":
@@ -803,8 +938,18 @@ def build_archetype_rough_cut(
     layout_mode = spec.shorts_layout
     crop_json = json.dumps([{"time_ms": k.time_ms, "cx": k.center_x, "cy": k.center_y} for k in vision.face_track])
     if project.archetype == "gym-workout" and gym_assembled_sets:
-        ranked_sets = sorted(gym_assembled_sets, key=lambda item: item[5].peak_energy, reverse=True)[:3]
-        for rank, (set_idx, asset, s_in, s_out, _t_start, win) in enumerate(ranked_sets):
+        # Prefer enabled PR / working sets for 9:16 Shorts highlights
+        enabled_sets = [item for item in gym_assembled_sets if item[6].enabled and item[7]["phase"] != "setup_rest"]
+        pool = enabled_sets or gym_assembled_sets
+        ranked_sets = sorted(
+            pool,
+            key=lambda item: (
+                2 if item[7]["phase"] == "pr_set" else (1 if item[7]["phase"] == "working_set" else 0),
+                item[5].peak_energy,
+            ),
+            reverse=True,
+        )[:3]
+        for rank, (_set_idx, asset, s_in, s_out, _t_start, win, _clip_obj, meta_seg) in enumerate(ranked_sets):
             clip_dur = max(1000, s_out - s_in)
             target_len = min(45_000, max(min(15_000, clip_dur), clip_dur))
             mid = (s_in + s_out) // 2
@@ -823,7 +968,7 @@ def build_archetype_rough_cut(
             session.add(
                 ShortCandidate(
                     project_id=project.id,
-                    title=f"Set {set_idx:02d} Highlight ({Path(asset.source_path).stem})",
+                    title=f"{meta_seg['exercise']} Highlight"[:120],
                     hook_score=round(min(0.98, 0.92 - 0.04 * rank), 2),
                     start_ms=sh_s,
                     end_ms=max(sh_s + 500, sh_e),

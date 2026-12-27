@@ -17,9 +17,17 @@ from app.llm.ollama import (
     DirectorPlan,
     DirectorShortHook,
     LocalizedDirectorCopy,
+    WorkoutSegmentGuess,
 )
 from app.stt.provider import SilenceInterval, STTResult, TranscribedWord
-from app.vision.analyzer import ActiveSetWindow, CodeROIBox, CropKeyframe, VisionAnalysisResult, smooth_crop_track
+from app.vision.analyzer import (
+    ActiveSetWindow,
+    CodeROIBox,
+    CropKeyframe,
+    VisionAnalysisResult,
+    classify_workout_segment_heuristic,
+    smooth_crop_track,
+)
 
 
 class FakeMediaRunner:
@@ -114,6 +122,41 @@ class FakeSTTProvider:
             silences=[SilenceInterval(1050, 1700)],
         )
 
+    async def identify_workout_segments(
+        self,
+        *,
+        segments: list[dict[str, Any]],
+        language: str = "en",
+    ) -> list[WorkoutSegmentGuess]:
+        if not segments:
+            return []
+        energies = [float(s.get("peak_energy", 0.0) or 0.0) for s in segments]
+        max_e = max(energies) if energies else 0.0
+        sorted_e = sorted(energies)
+        med_e = sorted_e[len(sorted_e) // 2] if sorted_e else 0.0
+        out: list[WorkoutSegmentGuess] = []
+        for i, seg in enumerate(segments):
+            h = classify_workout_segment_heuristic(
+                index=i,
+                total_segments=len(segments),
+                duration_ms=int(seg.get("duration_ms", 0) or 0),
+                peak_energy=float(seg.get("peak_energy", 0.0) or 0.0),
+                max_session_energy=max_e,
+                median_session_energy=med_e,
+                source_stem=str(seg.get("source_stem", "")),
+                language=language,
+            )
+            out.append(
+                WorkoutSegmentGuess(
+                    index=i,
+                    phase=h["phase"],
+                    exercise=str(h["exercise"]),
+                    confidence=float(h["confidence"]),
+                    ai_source="heuristic",
+                )
+            )
+        return out
+
     async def unload(self) -> None:
         self.unloaded = True
 
@@ -122,7 +165,14 @@ class FakeVisionAnalyzer:
     def __init__(self) -> None:
         self.unloaded = False
 
-    async def analyze(self, media_path: str, *, archetype: str) -> VisionAnalysisResult:
+    async def analyze(
+        self,
+        media_path: str,
+        *,
+        archetype: str,
+        workout_preset: str = "standard",
+    ) -> VisionAnalysisResult:
+        _ = workout_preset
         raw_face = [
             CropKeyframe(0, 0.5, 0.35, 1.0),
             CropKeyframe(5000, 0.58, 0.36, 1.05),
@@ -140,6 +190,41 @@ class FakeVisionAnalyzer:
             if archetype == "gym-workout"
             else [],
         )
+
+    async def identify_workout_segments(
+        self,
+        *,
+        segments: list[dict[str, Any]],
+        language: str = "en",
+    ) -> list[WorkoutSegmentGuess]:
+        if not segments:
+            return []
+        energies = [float(s.get("peak_energy", 0.0) or 0.0) for s in segments]
+        max_e = max(energies) if energies else 0.0
+        sorted_e = sorted(energies)
+        med_e = sorted_e[len(sorted_e) // 2] if sorted_e else 0.0
+        out: list[WorkoutSegmentGuess] = []
+        for i, seg in enumerate(segments):
+            h = classify_workout_segment_heuristic(
+                index=i,
+                total_segments=len(segments),
+                duration_ms=int(seg.get("duration_ms", 0) or 0),
+                peak_energy=float(seg.get("peak_energy", 0.0) or 0.0),
+                max_session_energy=max_e,
+                median_session_energy=med_e,
+                source_stem=str(seg.get("source_stem", "")),
+                language=language,
+            )
+            out.append(
+                WorkoutSegmentGuess(
+                    index=i,
+                    phase=h["phase"],
+                    exercise=str(h["exercise"]),
+                    confidence=float(h["confidence"]),
+                    ai_source="heuristic",
+                )
+            )
+        return out
 
     async def unload(self) -> None:
         self.unloaded = True
@@ -235,6 +320,41 @@ class FakeLLMProvider:
             "frame_pct": 0.35,
         }
 
+    async def identify_workout_segments(
+        self,
+        *,
+        segments: list[dict[str, Any]],
+        language: str = "en",
+    ) -> list[WorkoutSegmentGuess]:
+        if not segments:
+            return []
+        energies = [float(s.get("peak_energy", 0.0) or 0.0) for s in segments]
+        max_e = max(energies) if energies else 0.0
+        sorted_e = sorted(energies)
+        med_e = sorted_e[len(sorted_e) // 2] if sorted_e else 0.0
+        out: list[WorkoutSegmentGuess] = []
+        for i, seg in enumerate(segments):
+            h = classify_workout_segment_heuristic(
+                index=i,
+                total_segments=len(segments),
+                duration_ms=int(seg.get("duration_ms", 0) or 0),
+                peak_energy=float(seg.get("peak_energy", 0.0) or 0.0),
+                max_session_energy=max_e,
+                median_session_energy=med_e,
+                source_stem=str(seg.get("source_stem", "")),
+                language=language,
+            )
+            out.append(
+                WorkoutSegmentGuess(
+                    index=i,
+                    phase=h["phase"],
+                    exercise=str(h["exercise"]),
+                    confidence=float(h["confidence"]),
+                    ai_source="heuristic",
+                )
+            )
+        return out
+
     async def unload(self) -> None:
         self.unloaded = True
 
@@ -258,8 +378,7 @@ class FakeTTSRouter:
         status = self._ready_map.get(norm, "missing")
         if status == "missing":
             raise RuntimeError(
-                f"Local TTS backend for '{norm}' is not installed. "
-                f"Run `uv run videon models --download --lang {norm}`."
+                f"Local TTS backend for '{norm}' is not installed. Run `uv run videon models --download --lang {norm}`."
             )
         return status
 

@@ -11,6 +11,7 @@ from app.core.languages import (
     AdrDubModeLiteral,
     LanguageCodeLiteral,
     LanguageHintLiteral,
+    WorkoutPhaseLiteral,
 )
 
 ArchetypeLiteral = Literal[
@@ -99,6 +100,30 @@ class ProjectCreateRequest(BaseModel):
     target_resolution: Literal["1080p60", "1440p60"] = "1080p60"
 
 
+class ProjectUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=140)
+    archetype: ArchetypeLiteral | None = None
+    primary_language: LanguageHintLiteral | None = None
+    target_languages: list[LanguageCodeLiteral] | None = None
+    target_resolution: Literal["1080p60", "1440p60"] | None = None
+
+
+class MediaAssetUpdateRequest(BaseModel):
+    role: Literal["main", "screen", "webcam", "mic", "bgm"] | None = None
+    sync_offset_ms: float | None = None
+
+
+class WorkoutOverlayMeta(BaseModel):
+    phase: WorkoutPhaseLiteral = "working_set"
+    exercise: str = Field(default="", max_length=100)
+    weight: str = Field(default="", max_length=32)
+    reps: str = Field(default="", max_length=32)
+    rpe: str = Field(default="", max_length=16)
+    is_pr: bool = False
+    confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+    ai_source: str = "heuristic"
+
+
 class ProjectResponse(BaseModel):
     id: str
     name: str
@@ -109,6 +134,7 @@ class ProjectResponse(BaseModel):
     target_resolution: str
     active_revision_id: str | None
     postprod_config: dict[str, Any]
+    director_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class MediaScanRequest(BaseModel):
@@ -146,6 +172,88 @@ class MediaBrowseFile(BaseModel):
     size_bytes: int
     ext: str
     root: str
+    mtime_ms: int = 0
+    media_type: str = "video"
+
+
+class SavedFolderResponse(BaseModel):
+    id: str
+    path: str
+    kind: Literal["media", "export"] = "media"
+    label: str
+    created_at: str
+
+
+class SavedFolderCreateRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=1024)
+    label: str | None = Field(default=None, max_length=120)
+
+
+class QuickPlaceItem(BaseModel):
+    id: str
+    label: str
+    path: str
+    kind: Literal["configured", "saved", "quick", "drive"]
+    folder_id: str | None = None
+
+
+class MediaPlacesResponse(BaseModel):
+    places: list[QuickPlaceItem]
+    native_picker_available: bool
+    native_picker_backend: str | None = None
+    lan_mode: bool = False
+
+
+class ExplorerDirItem(BaseModel):
+    name: str
+    path: str
+    media_count: int = 0
+
+
+class ExplorerFileItem(BaseModel):
+    name: str
+    path: str
+    parent_dir: str
+    size_bytes: int
+    mtime_ms: int
+    ext: str
+    media_type: Literal["video", "audio"]
+    is_authorized: bool = False
+
+
+class MediaExploreResponse(BaseModel):
+    current_dir: str
+    parent_dir: str | None = None
+    is_authorized: bool = False
+    breadcrumbs: list[ExplorerDirItem] = Field(default_factory=list)
+    subdirectories: list[ExplorerDirItem] = Field(default_factory=list)
+    files: list[ExplorerFileItem] = Field(default_factory=list)
+
+
+class MediaSearchResponse(BaseModel):
+    scope: Literal["folder", "library", "computer"]
+    query: str
+    searched_roots: list[str] = Field(default_factory=list)
+    files: list[ExplorerFileItem] = Field(default_factory=list)
+    total_scanned_dirs: int = 0
+    truncated: bool = False
+    elapsed_ms: int = 0
+
+
+class NativePickRequest(BaseModel):
+    mode: Literal["files", "folder"] = "files"
+    initial_dir: str | None = None
+    auto_authorize: bool = True
+
+
+class NativePickResponse(BaseModel):
+    available: bool
+    cancelled: bool
+    backend: str | None = None
+    files: list[ExplorerFileItem] = Field(default_factory=list)
+    folder_path: str | None = None
+    authorized_roots: list[str] = Field(default_factory=list)
+    detail: str | None = None
 
 
 class MediaBrowseResponse(BaseModel):
@@ -177,6 +285,10 @@ class ExportDirectoryBrowseResponse(BaseModel):
     current_dir: str | None = None
     parent_dir: str | None = None
     subdirectories: list[ExportDirectoryItem] = Field(default_factory=list)
+    quick_places: list[QuickPlaceItem] = Field(default_factory=list)
+    saved_roots: list[SavedFolderResponse] = Field(default_factory=list)
+    native_picker_available: bool = False
+    is_authorized: bool = True
 
 
 class SyncRequest(BaseModel):
@@ -197,6 +309,10 @@ class DirectRequest(BaseModel):
     target_languages: list[LanguageCodeLiteral] | None = None
     whisper_model: Literal["auto", "small", "medium", "large-v3-turbo"] = "auto"
     tech_glossary: list[str] | None = None
+    workout_preset: Literal["standard", "explosive_1rm", "isometric_slow"] = "standard"
+    workout_lead_in_ms: int = Field(default=1500, ge=0, le=5000)
+    workout_rack_out_ms: int = Field(default=1000, ge=0, le=5000)
+    skip_stt: bool | None = None
 
 
 class TimelineEditRequest(BaseModel):
@@ -212,6 +328,12 @@ class TimelineEditRequest(BaseModel):
         "delete_clip",
         "set_speed",
         "set_transition",
+        "insert_clip",
+        "duplicate_clip",
+        "merge_clips",
+        "renumber_overlays",
+        "set_clip_label",
+        "batch_workout_phase",
         "add_overlay",
         "update_overlay",
         "delete_overlay",
@@ -220,6 +342,11 @@ class TimelineEditRequest(BaseModel):
     cut_id: str | None = None
     accepted: bool | None = None
     clip_id: str | None = None
+    media_asset_id: str | None = None
+    after_clip_id: str | None = None
+    target_clip_id: str | None = None
+    clip_label: str | None = Field(default=None, max_length=100)
+    clip_offset_ms: int | None = Field(default=None, ge=0)
     zoom_scale: float | None = Field(default=None, ge=1.0, le=3.0)
     zoom_center_x: float | None = Field(default=None, ge=0.0, le=1.0)
     zoom_center_y: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -238,6 +365,8 @@ class TimelineEditRequest(BaseModel):
     overlay_start_ms: int | None = Field(default=None, ge=0)
     overlay_end_ms: int | None = Field(default=None, ge=0)
     overlay_language: LanguageHintLiteral | None = None
+    workout_meta: WorkoutOverlayMeta | None = None
+    target_phases: list[WorkoutPhaseLiteral] | None = None
 
 
 class PostProdUpdateRequest(BaseModel):
@@ -283,6 +412,7 @@ class ShortUpdateRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=140)
     start_ms: int | None = Field(default=None, ge=0)
     end_ms: int | None = Field(default=None, ge=0)
+    media_asset_id: str | None = None
 
 
 class ExportRequest(BaseModel):

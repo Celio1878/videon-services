@@ -113,6 +113,7 @@ class TimelineClip(SQLModel, table=True):
     speed: float = 1.0
     transition_type: str = "cut"  # cut | crossfade | fadeblack
     crossfade_ms: int = 20
+    label: str = Field(default="")
     enabled: bool = True
 
 
@@ -170,6 +171,9 @@ class OverlayElement(SQLModel, table=True):
     title: str
     payload_json: str = "{}"
     translations_json: str = Field(default="{}")
+    clip_id: str | None = Field(default=None, index=True)
+    clip_offset_ms: int | None = None
+    auto_number: bool = Field(default=False)
     rendered_png_path: str | None = None
 
 
@@ -247,3 +251,13 @@ class PairedDevice(SQLModel, table=True):
     pairing_code_used: str = ""
     created_at: datetime = Field(default_factory=_utcnow)
     revoked: bool = False
+
+
+class SavedFolder(SQLModel, table=True):
+    """User-authorized media or export folder persisted in SQLite (no .env edits required)."""
+
+    id: str = Field(default_factory=_uuid, primary_key=True)
+    path: str = Field(index=True)
+    kind: str = Field(default="media", index=True)  # media | export
+    label: str = Field(default="")
+    created_at: datetime = Field(default_factory=_utcnow)
