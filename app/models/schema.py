@@ -65,6 +65,8 @@ class MediaAsset(SQLModel, table=True):
     fps: float = 60.0
     duration_ms: int = 0
     sync_offset_ms: float = 0.0
+    order_index: int = Field(default=0, index=True)
+    recorded_at_ms: int = Field(default=0)
     proxy_path: str | None = None
     waveform_path: str | None = None
     created_at: datetime = Field(default_factory=_utcnow)
@@ -106,6 +108,7 @@ class TimelineClip(SQLModel, table=True):
     source_in_ms: int = 0
     source_out_ms: int = 0
     timeline_start_ms: int = 0
+    order_index: int = Field(default=0, index=True)
     zoom_scale: float = 1.0
     zoom_center_x: float = 0.5
     zoom_center_y: float = 0.5

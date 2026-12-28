@@ -63,11 +63,17 @@ def test_explore_sorting_filtering_and_forbidden_paths(client: TestClient, tmp_p
     _make_file(folder / ".hidden_dir" / "secret.mp4", size=100)
     (folder / "sub_clips").mkdir()
 
-    # Default sort=newest, kind=all
+    # Default sort=name (natural), kind=all
     res = client.get("/api/media/explore", params={"path": str(folder)}).json()
-    assert [f["name"] for f in res["files"]] == ["beat.mp3", "zeta.mp4", "alpha.mov"]
+    assert [f["name"] for f in res["files"]] == ["alpha.mov", "beat.mp3", "zeta.mp4"]
     assert [d["name"] for d in res["subdirectories"]] == ["sub_clips"]
     assert res["breadcrumbs"]
+
+    # Explicit sort=newest and sort=oldest
+    res_new = client.get("/api/media/explore", params={"path": str(folder), "sort": "newest"}).json()
+    assert [f["name"] for f in res_new["files"]] == ["beat.mp3", "zeta.mp4", "alpha.mov"]
+    res_old = client.get("/api/media/explore", params={"path": str(folder), "sort": "oldest"}).json()
+    assert [f["name"] for f in res_old["files"]] == ["alpha.mov", "zeta.mp4", "beat.mp3"]
 
     # Sort by name, filter video
     res_vid = client.get(

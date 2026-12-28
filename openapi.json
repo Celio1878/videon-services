@@ -24,6 +24,42 @@
         "title": "AssetDeleteResponse",
         "type": "object"
       },
+      "AssetReorderRequest": {
+        "properties": {
+          "asset_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Ids"
+          },
+          "sort_by": {
+            "anyOf": [
+              {
+                "enum": [
+                  "name",
+                  "oldest",
+                  "newest"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sort By"
+          }
+        },
+        "title": "AssetReorderRequest",
+        "type": "object"
+      },
       "CaptionCueUpdateRequest": {
         "properties": {
           "language": {
@@ -721,6 +757,11 @@
             "title": "Is Vfr",
             "type": "boolean"
           },
+          "order_index": {
+            "default": 0,
+            "title": "Order Index",
+            "type": "integer"
+          },
           "pix_fmt": {
             "default": "yuv420p",
             "title": "Pix Fmt",
@@ -740,6 +781,11 @@
               }
             ],
             "title": "Proxy Path"
+          },
+          "recorded_at_ms": {
+            "default": 0,
+            "title": "Recorded At Ms",
+            "type": "integer"
           },
           "role": {
             "title": "Role",
@@ -3563,6 +3609,8 @@
               "split_clip",
               "trim_clip",
               "reorder_clip",
+              "reorder_clips",
+              "sort_clips",
               "toggle_clip",
               "delete_clip",
               "set_speed",
@@ -3601,6 +3649,13 @@
               }
             ],
             "title": "Clip Id"
+          },
+          "clip_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Clip Ids",
+            "type": "array"
           },
           "clip_label": {
             "anyOf": [
@@ -3781,6 +3836,22 @@
               }
             ],
             "title": "Overlay Title"
+          },
+          "sort_by": {
+            "anyOf": [
+              {
+                "enum": [
+                  "asset_order",
+                  "source_name",
+                  "recorded_at"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sort By"
           },
           "source_in_ms": {
             "anyOf": [
@@ -4462,7 +4533,7 @@
             "name": "sort",
             "required": false,
             "schema": {
-              "default": "newest",
+              "default": "name",
               "title": "Sort",
               "type": "string"
             }
@@ -4761,7 +4832,7 @@
             "name": "sort",
             "required": false,
             "schema": {
-              "default": "newest",
+              "default": "name",
               "title": "Sort",
               "type": "string"
             }
@@ -5188,6 +5259,62 @@
           }
         },
         "summary": "List Project Assets",
+        "tags": [
+          "ingest"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/assets/reorder": {
+      "patch": {
+        "operationId": "reorder_project_assets_api_projects__project_id__assets_reorder_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssetReorderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/MediaAssetResponse"
+                  },
+                  "title": "Response Reorder Project Assets Api Projects  Project Id  Assets Reorder Patch",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reorder Project Assets",
         "tags": [
           "ingest"
         ]

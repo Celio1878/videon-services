@@ -14,6 +14,7 @@ from typing import Any, Literal
 from PIL import Image, ImageDraw
 
 from app.core.config import Settings
+from app.core.ordering import sort_explorer_files
 from app.ingest.runner import MediaRunner
 from app.models.schema import SavedFolder
 
@@ -257,13 +258,9 @@ def _media_type_for_ext(ext: str) -> Literal["video", "audio"]:
 
 def _sort_files(
     files: list[dict[str, Any]],
-    sort_by: Literal["newest", "name", "size"],
+    sort_by: Literal["name", "oldest", "newest", "size"],
 ) -> list[dict[str, Any]]:
-    if sort_by == "name":
-        return sorted(files, key=lambda f: f["name"].lower())
-    if sort_by == "size":
-        return sorted(files, key=lambda f: (-int(f["size_bytes"]), f["name"].lower()))
-    return sorted(files, key=lambda f: (-int(f["mtime_ms"]), f["name"].lower()))
+    return sort_explorer_files(files, sort_by)
 
 
 def _build_breadcrumbs(current_dir: Path) -> list[dict[str, Any]]:
@@ -287,7 +284,7 @@ def explore_directory(
     *,
     effective_roots: list[Path],
     media_kind: Literal["all", "video", "audio"] = "all",
-    sort_by: Literal["newest", "name", "size"] = "newest",
+    sort_by: Literal["name", "oldest", "newest", "size"] = "name",
 ) -> dict[str, Any]:
     """List immediate safe subdirectories and media files inside `directory`."""
     resolved = validate_local_browsable_dir(directory)
@@ -364,7 +361,7 @@ def _search_media_sync(
     effective_roots: list[Path],
     scratch_dir: Path,
     media_kind: Literal["all", "video", "audio"],
-    sort_by: Literal["newest", "name", "size"],
+    sort_by: Literal["name", "oldest", "newest", "size"],
     max_depth: int,
     max_results: int,
     timeout_sec: float,
@@ -471,7 +468,7 @@ async def search_computer_media(
     effective_roots: list[Path],
     settings: Settings,
     media_kind: Literal["all", "video", "audio"] = "all",
-    sort_by: Literal["newest", "name", "size"] = "newest",
+    sort_by: Literal["name", "oldest", "newest", "size"] = "name",
     max_depth: int = 6,
     max_results: int = 200,
     timeout_sec: float = 4.0,

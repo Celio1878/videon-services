@@ -7,8 +7,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from sqlmodel import Session
+from sqlmodel import Session, select
 
+from app.core.ordering import extract_recorded_at_ms
 from app.core.security import resolve_allowlisted_media_path
 from app.ingest.runner import MediaRunner
 from app.models.schema import AudioStream, MediaAsset
@@ -87,6 +88,8 @@ async def scan_media_assets(
     runner: MediaRunner,
 ) -> list[MediaAsset]:
     """Resolve paths strictly within allowlisted roots and index video + audio streams read-only."""
+    existing_assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+    next_order_idx = max((int(getattr(a, "order_index", 0)) for a in existing_assets), default=-1) + 1
     indexed: list[MediaAsset] = []
     for raw_path in paths:
         resolved = resolve_allowlisted_media_path(raw_path, allowlisted_roots)
@@ -161,7 +164,10 @@ async def scan_media_assets(
             height=disp_h,
             fps=fps,
             duration_ms=duration_ms,
+            order_index=next_order_idx,
+            recorded_at_ms=extract_recorded_at_ms(probe_data, resolved),
         )
+        next_order_idx += 1
         session.add(asset)
         session.flush()
 

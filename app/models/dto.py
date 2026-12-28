@@ -113,6 +113,11 @@ class MediaAssetUpdateRequest(BaseModel):
     sync_offset_ms: float | None = None
 
 
+class AssetReorderRequest(BaseModel):
+    asset_ids: list[str] | None = None
+    sort_by: Literal["name", "oldest", "newest"] | None = None
+
+
 class WorkoutOverlayMeta(BaseModel):
     phase: WorkoutPhaseLiteral = "working_set"
     exercise: str = Field(default="", max_length=100)
@@ -160,6 +165,8 @@ class MediaAssetResponse(BaseModel):
     fps: float
     duration_ms: int
     sync_offset_ms: float
+    order_index: int = 0
+    recorded_at_ms: int = 0
     proxy_path: str | None
     waveform_path: str | None = None
     audio_tracks: int = 0
@@ -324,6 +331,8 @@ class TimelineEditRequest(BaseModel):
         "split_clip",
         "trim_clip",
         "reorder_clip",
+        "reorder_clips",
+        "sort_clips",
         "toggle_clip",
         "delete_clip",
         "set_speed",
@@ -354,6 +363,8 @@ class TimelineEditRequest(BaseModel):
     source_in_ms: int | None = Field(default=None, ge=0)
     source_out_ms: int | None = Field(default=None, ge=0)
     direction: Literal["left", "right"] | None = None
+    clip_ids: list[str] = Field(default_factory=list)
+    sort_by: Literal["asset_order", "source_name", "recorded_at"] | None = None
     enabled: bool | None = None
     speed: float | None = Field(default=None, ge=0.5, le=4.0)
     transition_type: Literal["cut", "crossfade", "fadeblack"] | None = None

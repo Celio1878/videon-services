@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from PIL import Image as _PILImage
 from sqlmodel import Session, select
 
+from app.api.asset_order_routes import asset_order_router
 from app.api.thumbnail_backdrop_routes import thumbnail_backdrop_router
 from app.api.thumbnail_candidate_routes import thumbnail_candidate_router
 from app.api.thumbnail_copy_routes import thumbnail_copy_router
@@ -32,6 +33,7 @@ from app.core.languages import (
     list_language_specs,
     normalize_language_code,
 )
+from app.core.ordering import natural_sort_key, order_project_assets, order_timeline_clips
 from app.core.security import (
     build_pairing_qr_svg,
     generate_lan_secret,
@@ -147,9 +149,16 @@ from app.render.compiler import (
     build_resolve_linux_dnxhr_command,
     build_vidstab_detect_command,
 )
-from app.timeline.edl import _sync_clip_linked_overlays, apply_timeline_edit, redo_revision, undo_revision
+from app.timeline.edl import (
+    _sync_clip_linked_overlays,
+    apply_timeline_edit,
+    apply_timeline_edit_with_meta,
+    redo_revision,
+    undo_revision,
+)
 
 router = APIRouter()
+router.include_router(asset_order_router)
 router.include_router(thumbnail_candidate_router)
 router.include_router(thumbnail_copy_router)
 router.include_router(thumbnail_backdrop_router)
@@ -180,6 +189,8 @@ def _asset_to_dto(session: Session, a: MediaAsset) -> MediaAssetResponse:
         fps=a.fps,
         duration_ms=a.duration_ms,
         sync_offset_ms=a.sync_offset_ms,
+        order_index=int(getattr(a, "order_index", 0)),
+        recorded_at_ms=int(getattr(a, "recorded_at_ms", 0)),
         proxy_path=a.proxy_path,
         waveform_path=a.waveform_path,
         audio_tracks=audio_count,
@@ -616,11 +627,11 @@ async def explore_local_media(
     request: Request,
     path: str | None = None,
     media_kind: str = "all",
-    sort: str = "newest",
+    sort: str = "name",
 ) -> MediaExploreResponse:
     settings = request.app.state.settings
     kind_val = media_kind if media_kind in ("all", "video", "audio") else "all"
-    sort_val = sort if sort in ("newest", "name", "size") else "newest"
+    sort_val = sort if sort in ("name", "oldest", "newest", "size") else "name"
     with Session(request.app.state.engine) as session:
         effective_roots = _get_effective_media_roots(session, settings)
     target = Path(path) if path else (effective_roots[0] if effective_roots else Path.home())
@@ -655,12 +666,12 @@ async def search_local_media(
     scope: str = "library",
     path: str | None = None,
     media_kind: str = "all",
-    sort: str = "newest",
+    sort: str = "name",
 ) -> MediaSearchResponse:
     settings = request.app.state.settings
     scope_val = scope if scope in ("folder", "library", "computer") else "library"
     kind_val = media_kind if media_kind in ("all", "video", "audio") else "all"
-    sort_val = sort if sort in ("newest", "name", "size") else "newest"
+    sort_val = sort if sort in ("name", "oldest", "newest", "size") else "name"
     if settings.lan_mode and scope_val == "computer":
         raise HTTPException(status_code=403, detail="Computer-wide search is disabled in --lan mode")
     with Session(request.app.state.engine) as session:
@@ -747,6 +758,7 @@ async def pick_native_media(payload: NativePickRequest, request: Request) -> Nat
                         is_authorized=True if payload.auto_authorize else False,
                     )
                 )
+    files.sort(key=lambda f: natural_sort_key(f.name))
     return NativePickResponse(
         available=True,
         cancelled=False,
@@ -791,7 +803,9 @@ async def list_project_assets(project_id: str, request: Request) -> list[MediaAs
         proj = session.get(Project, project_id)
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found")
-        assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        assets = order_project_assets(
+            list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        )
         return [_asset_to_dto(session, a) for a in assets]
 
 
@@ -873,7 +887,9 @@ async def sync_audio_tracks(project_id: str, payload: SyncRequest, request: Requ
 async def build_proxies(project_id: str, request: Request) -> list[MediaAssetResponse]:
     cache_mgr: ScratchCacheHandle = request.app.state.scratch_cache
     with Session(request.app.state.engine) as session:
-        assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        assets = order_project_assets(
+            list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        )
         if not assets:
             raise HTTPException(status_code=404, detail="No media assets found for project")
         for a in assets:
@@ -970,7 +986,9 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
             if payload.target_languages is not None
             else _parse_target_languages(getattr(proj, "target_languages_json", "[]"))
         )
-        assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        assets = order_project_assets(
+            list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        )
         if not assets:
             raise HTTPException(status_code=400, detail="Scan at least one media asset before running AI Director")
         archetype_val = proj.archetype
@@ -1168,11 +1186,13 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
                 clip_thumb_dir = scratch_root / "clip_thumbs" / project_id
                 clip_thumb_dir.mkdir(parents=True, exist_ok=True)
                 with Session(request.app.state.engine) as session:
-                    gym_assets = [
-                        a
-                        for a in session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all()
-                        if a.role != "bgm"
-                    ]
+                    gym_assets = order_project_assets(
+                        [
+                            a
+                            for a in session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all()
+                            if a.role != "bgm"
+                        ]
+                    )
                     gym_primary = next((a for a in gym_assets if a.role in ("screen", "main")), gym_assets[0])
                     cand_wins = collect_workout_candidate_windows(
                         video_assets=gym_assets,
@@ -1224,7 +1244,9 @@ async def run_ai_director(project_id: str, payload: DirectRequest, request: Requ
         with Session(request.app.state.engine) as session:
             fresh_proj = session.get(Project, project_id)
             assert fresh_proj is not None
-            fresh_assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+            fresh_assets = order_project_assets(
+                list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+            )
             rev, meta = build_archetype_rough_cut(
                 session,
                 project=fresh_proj,
@@ -1509,9 +1531,8 @@ async def get_timeline(project_id: str, request: Request) -> dict[str, Any]:
         if not proj.active_revision_id:
             return {"revision": None, "clips": [], "cuts": [], "words": [], "overlays": [], "cues": []}
         rev = session.get(TimelineRevision, proj.active_revision_id)
-        clips = sorted(
-            session.exec(select(TimelineClip).where(TimelineClip.revision_id == proj.active_revision_id)).all(),
-            key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+        clips = order_timeline_clips(
+            list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == proj.active_revision_id)).all())
         )
         cuts = list(session.exec(select(CutDecision).where(CutDecision.revision_id == proj.active_revision_id)).all())
         overlays = list(
@@ -1536,10 +1557,15 @@ async def edit_timeline(project_id: str, payload: TimelineEditRequest, request: 
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found")
         try:
-            rev = apply_timeline_edit(session, proj, payload)
+            rev, clip_id_map, selected_clip_id = apply_timeline_edit_with_meta(session, proj, payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"revision_id": rev.id, "summary": rev.summary}
+        return {
+            "revision_id": rev.id,
+            "summary": rev.summary,
+            "clip_id_map": clip_id_map,
+            "selected_clip_id": selected_clip_id,
+        }
 
 
 @router.post("/api/projects/{project_id}/timeline/undo", tags=["timeline"])
@@ -1713,11 +1739,12 @@ async def get_project_live_otio(project_id: str, request: Request) -> dict[str, 
             raise HTTPException(status_code=404, detail="Project has no active timeline revision yet")
         rev = session.get(TimelineRevision, proj.active_revision_id)
         assert rev is not None
-        clips = sorted(
-            session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev.id)).all(),
-            key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+        clips = order_timeline_clips(
+            list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev.id)).all())
         )
-        assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        assets = order_project_assets(
+            list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        )
         assets_by_id = {a.id: a for a in assets}
         overlays = list(session.exec(select(OverlayElement).where(OverlayElement.revision_id == rev.id)).all())
         return build_otio_dict(
@@ -1859,7 +1886,9 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             raise HTTPException(status_code=400, detail="Run AI Director before exporting")
         rev = session.get(TimelineRevision, proj.active_revision_id)
         assert rev is not None
-        assets = list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        assets = order_project_assets(
+            list(session.exec(select(MediaAsset).where(MediaAsset.project_id == project_id)).all())
+        )
         assets_by_id = {a.id: a for a in assets}
         video_assets = [a for a in assets if a.role != "bgm"]
         if not video_assets:
@@ -1977,7 +2006,8 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
 
         subs_dir = delivery_dir / "subtitles"
         subs_dir.mkdir(parents=True, exist_ok=True)
-        timeline_cues = remap_cues_to_clips(cues, clips)
+        ordered_clips = order_timeline_clips([c for c in clips if c.source_out_ms > c.source_in_ms])
+        timeline_cues = remap_cues_to_clips(cues, ordered_clips)
         primary_lang = timeline_cues[0].language if timeline_cues else (cues[0].language if cues else "pt-BR")
         export_lang_list = [normalize_language_code(x) for x in (payload.export_languages or [])]
         all_sub_langs = list(
@@ -2069,10 +2099,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             game_ducking_db=post_cfg.game_ducking_db,
             bgm_volume_db=post_cfg.bgm_volume_db,
         )
-        ordered_clips = sorted(
-            [c for c in clips if c.source_out_ms > c.source_in_ms],
-            key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
-        )
+        # ordered_clips already sorted deterministically via order_timeline_clips above
         pip_path_val = Path(webcam_asset.source_path) if webcam_asset is not None else None
         pip_offset_val = float(webcam_asset.sync_offset_ms) if webcam_asset is not None else 0.0
         pip_has_audio_val = asset_has_audio.get(webcam_asset.id, False) if webcam_asset is not None else False
@@ -2400,7 +2427,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             export_otio(
                 project=proj,
                 revision=rev,
-                clips=clips,
+                clips=ordered_clips,
                 assets_by_id=assets_by_id,
                 overlays=overlays,
                 out_path=delivery_dir / "project.otio",
@@ -2409,7 +2436,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             export_fcpxml(
                 project=proj,
                 revision=rev,
-                clips=clips,
+                clips=ordered_clips,
                 assets_by_id=assets_by_id,
                 out_path=delivery_dir / "project.fcpxml",
                 preset=payload.preset,
@@ -2418,7 +2445,7 @@ async def export_project(project_id: str, payload: ExportRequest, request: Reque
             export_mlt(
                 project=proj,
                 revision=rev,
-                clips=clips,
+                clips=ordered_clips,
                 assets_by_id=assets_by_id,
                 out_path=delivery_dir / "project.mlt",
                 preset=payload.preset,

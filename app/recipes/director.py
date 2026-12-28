@@ -17,6 +17,7 @@ from app.core.languages import (
     normalize_language_code,
     sanitize_workout_exercise_stem,
 )
+from app.core.ordering import order_project_assets
 from app.graphics.renderer import format_workout_overlay_body
 from app.llm.ollama import DirectorPlan
 from app.models.schema import (
@@ -312,6 +313,7 @@ def build_archetype_rough_cut(
     workout_identifications: list[Any] | None = None,
 ) -> tuple[TimelineRevision, dict[str, Any]]:
     """Assemble an editable TimelineRevision, TranscriptWords, CaptionCues, Overlays, and 9:16 Shorts."""
+    assets = order_project_assets(assets)
     spec = get_recipe_spec(project.archetype)
     video_assets = [a for a in assets if a.role != "bgm"] or assets
     non_webcam_assets = [a for a in video_assets if a.role != "webcam"] or video_assets
@@ -499,6 +501,7 @@ def build_archetype_rough_cut(
                 source_in_ms=s_in,
                 source_out_ms=s_out,
                 timeline_start_ms=t_cursor,
+                order_index=idx_c,
                 zoom_scale=zoom,
                 zoom_center_x=win.subject_cx,
                 zoom_center_y=win.subject_cy,
@@ -558,6 +561,7 @@ def build_archetype_rough_cut(
                     source_in_ms=s_in,
                     source_out_ms=s_out,
                     timeline_start_ms=t_cursor,
+                    order_index=idx,
                     zoom_scale=1.03,
                     speed=1.0,
                     transition_type="crossfade" if idx > 0 else "cut",
@@ -602,6 +606,7 @@ def build_archetype_rough_cut(
                     source_in_ms=s_in,
                     source_out_ms=s_out,
                     timeline_start_ms=t_cursor,
+                    order_index=step_counter - 1,
                     zoom_scale=zoom,
                     zoom_center_x=cx,
                     zoom_center_y=cy,
@@ -619,7 +624,7 @@ def build_archetype_rough_cut(
 
     elif project.archetype == "code-screen" and vision.code_rois:
         t_cursor = 0
-        for roi in vision.code_rois:
+        for idx_roi, roi in enumerate(vision.code_rois):
             s_in = max(0, min(roi.start_ms, duration_ms - 100))
             s_out = max(s_in + 100, min(roi.end_ms, duration_ms))
             if s_out - s_in < 350 and duration_ms >= 350:
@@ -633,6 +638,7 @@ def build_archetype_rough_cut(
                     source_in_ms=s_in,
                     source_out_ms=s_out,
                     timeline_start_ms=t_cursor,
+                    order_index=idx_roi,
                     zoom_scale=roi.zoom,
                     zoom_center_x=roi.center_x,
                     zoom_center_y=roi.center_y,
@@ -658,7 +664,7 @@ def build_archetype_rough_cut(
 
     elif project.archetype == "gaming" and vision.motion_peaks_ms:
         t_cursor = 0
-        for peak in vision.motion_peaks_ms:
+        for idx_peak, peak in enumerate(vision.motion_peaks_ms):
             s_in = max(0, peak - 4000)
             s_out = min(duration_ms, peak + 6000)
             if s_out - s_in < 350:
@@ -671,6 +677,7 @@ def build_archetype_rough_cut(
                     source_in_ms=s_in,
                     source_out_ms=s_out,
                     timeline_start_ms=t_cursor,
+                    order_index=idx_peak,
                     zoom_scale=1.08,
                     pip_corner="top-left",
                     crossfade_ms=20,
@@ -678,7 +685,7 @@ def build_archetype_rough_cut(
             )
             t_cursor += s_out - s_in
         if t_cursor == 0:
-            for s_in, s_out in subtract_cut_intervals(duration_ms, primary_cut_ranges):
+            for idx_k, (s_in, s_out) in enumerate(subtract_cut_intervals(duration_ms, primary_cut_ranges)):
                 session.add(
                     TimelineClip(
                         revision_id=rev.id,
@@ -687,6 +694,7 @@ def build_archetype_rough_cut(
                         source_in_ms=s_in,
                         source_out_ms=s_out,
                         timeline_start_ms=t_cursor,
+                        order_index=idx_k,
                         zoom_scale=1.08,
                         pip_corner="top-left",
                         crossfade_ms=20,
@@ -717,6 +725,7 @@ def build_archetype_rough_cut(
                     source_in_ms=s_in,
                     source_out_ms=s_out,
                     timeline_start_ms=t_cursor,
+                    order_index=idx,
                     zoom_scale=zoom,
                     pip_corner="bottom-right",
                     crossfade_ms=20,

@@ -16,6 +16,7 @@ from app.core.languages import (
     normalize_language_code,
     sanitize_workout_exercise_stem,
 )
+from app.core.ordering import order_timeline_clips
 from app.graphics.renderer import format_workout_overlay_body
 from app.models.dto import TimelineEditRequest
 from app.models.schema import (
@@ -27,6 +28,7 @@ from app.models.schema import (
     TimelineRevision,
     TranscriptWord,
 )
+from app.timeline.ordering import apply_reorder_clips, apply_sort_clips
 
 
 def _subtract_intervals(
@@ -69,13 +71,13 @@ def _repack_timeline_starts(session: Session, rev_id: str, *, ordered_clips: lis
     clips = (
         ordered_clips
         if ordered_clips is not None
-        else sorted(
-            session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev_id)).all(),
-            key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+        else order_timeline_clips(
+            list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev_id)).all())
         )
     )
     t_cursor = 0
-    for c in clips:
+    for idx, c in enumerate(clips):
+        c.order_index = idx
         c.timeline_start_ms = t_cursor
         if c.enabled:
             eff_dur = max(100, int(round(max(1, c.source_out_ms - c.source_in_ms) / max(0.25, c.speed))))
@@ -122,9 +124,8 @@ def _sync_clip_linked_overlays(
     force_renumber: bool = False,
 ) -> None:
     """Keep clip-linked overlays time-aligned with their clips and sequentially numbered across 7 languages."""
-    clips = sorted(
-        session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev_id)).all(),
-        key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+    clips = order_timeline_clips(
+        list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev_id)).all())
     )
     clips_by_id = {c.id: c for c in clips}
     overlays = list(session.exec(select(OverlayElement).where(OverlayElement.revision_id == rev_id)).all())
@@ -227,9 +228,8 @@ def _sync_clip_linked_overlays(
 def _resolve_cut_asset_id(session: Session, rev_id: str, cut_asset_id: str | None) -> str | None:
     if cut_asset_id:
         return cut_asset_id
-    first_clip = sorted(
-        session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev_id)).all(),
-        key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+    first_clip = order_timeline_clips(
+        list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev_id)).all())
     )
     return first_clip[0].media_asset_id if first_clip else None
 
@@ -249,9 +249,8 @@ def _carve_interval_from_clips(
     if e - s < 120:
         return
 
-    ordered = sorted(
-        session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev_id)).all(),
-        key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+    ordered = order_timeline_clips(
+        list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev_id)).all())
     )
     new_order: list[TimelineClip] = []
     enabled_total = sum(1 for c in ordered if c.enabled)
@@ -380,9 +379,8 @@ def _restore_interval_into_clips(
     ).all():
         blocked.append((w.start_ms, w.end_ms))
 
-    ordered = sorted(
-        session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev_id)).all(),
-        key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+    ordered = order_timeline_clips(
+        list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == rev_id)).all())
     )
     for clip in ordered:
         if clip.media_asset_id == asset_id:
@@ -480,9 +478,10 @@ def _clone_revision_with_maps(
     session.flush()
 
     clip_id_map: dict[str, str] = {}
-    for clip in sorted(
-        session.exec(select(TimelineClip).where(TimelineClip.revision_id == src_rev.id)).all(),
-        key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+    for idx_clip, clip in enumerate(
+        order_timeline_clips(
+            list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == src_rev.id)).all())
+        )
     ):
         cloned_clip = TimelineClip(
             revision_id=new_rev.id,
@@ -491,6 +490,7 @@ def _clone_revision_with_maps(
             source_in_ms=clip.source_in_ms,
             source_out_ms=clip.source_out_ms,
             timeline_start_ms=clip.timeline_start_ms,
+            order_index=idx_clip,
             zoom_scale=clip.zoom_scale,
             zoom_center_x=clip.zoom_center_x,
             zoom_center_y=clip.zoom_center_y,
@@ -611,6 +611,16 @@ def _create_linked_workout_overlay(
 
 def apply_timeline_edit(session: Session, project: Project, req: TimelineEditRequest) -> TimelineRevision:
     """Apply a transcript, cut, clip, workout set, transition, speed, or overlay edit non-destructively."""
+    new_rev, _clip_map, _selected_id = apply_timeline_edit_with_meta(session, project, req)
+    return new_rev
+
+
+def apply_timeline_edit_with_meta(
+    session: Session,
+    project: Project,
+    req: TimelineEditRequest,
+) -> tuple[TimelineRevision, dict[str, str], str | None]:
+    """Apply an edit and return (new_revision, clip_id_map, selected_clip_id)."""
     if not project.active_revision_id:
         raise ValueError("Project has no active timeline revision yet.")
 
@@ -620,6 +630,7 @@ def apply_timeline_edit(session: Session, project: Project, req: TimelineEditReq
         source_rev_id=project.active_revision_id,
         summary=f"Edit: {req.action}",
     )
+    selected_clip_id: str | None = clip_id_map.get(req.clip_id, req.clip_id) if req.clip_id else None
 
     if req.action in ("delete_words", "restore_words"):
         mark_deleted = req.action == "delete_words"
@@ -735,7 +746,13 @@ def apply_timeline_edit(session: Session, project: Project, req: TimelineEditReq
         session.add(target_clip)
         session.add(right_clip)
         session.flush()
-        _repack_timeline_starts(session, new_rev.id)
+        ordered = order_timeline_clips(
+            list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all())
+        )
+        idx = next((i for i, c in enumerate(ordered) if c.id == target_clip.id), len(ordered) - 1)
+        ordered = [c for c in ordered if c.id != right_clip.id]
+        ordered.insert(idx + 1, right_clip)
+        _repack_timeline_starts(session, new_rev.id, ordered_clips=ordered)
 
         if project.archetype in ("gym-workout", "maintenance"):
             src_ov = session.exec(
@@ -823,6 +840,7 @@ def apply_timeline_edit(session: Session, project: Project, req: TimelineEditReq
         else:
             ordered.append(new_clip)
         _repack_timeline_starts(session, new_rev.id, ordered_clips=ordered)
+        selected_clip_id = new_clip.id
 
         if project.archetype == "gym-workout":
             wm = req.workout_meta
@@ -873,6 +891,7 @@ def apply_timeline_edit(session: Session, project: Project, req: TimelineEditReq
         idx = next((i for i, c in enumerate(ordered) if c.id == src_clip.id), len(ordered) - 1)
         ordered.insert(idx + 1, dup_clip)
         _repack_timeline_starts(session, new_rev.id, ordered_clips=ordered)
+        selected_clip_id = dup_clip.id
 
         src_ov = session.exec(
             select(OverlayElement).where(
@@ -931,11 +950,26 @@ def apply_timeline_edit(session: Session, project: Project, req: TimelineEditReq
         _repack_timeline_starts(session, new_rev.id, ordered_clips=remaining)
         _sync_clip_linked_overlays(session, new_rev.id, project)
 
+    elif req.action == "reorder_clips":
+        ordered = order_timeline_clips(
+            list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all())
+        )
+        reordered = apply_reorder_clips(ordered, req.clip_ids, clip_id_map)
+        _repack_timeline_starts(session, new_rev.id, ordered_clips=reordered)
+        _sync_clip_linked_overlays(session, new_rev.id, project)
+
+    elif req.action == "sort_clips":
+        ordered = order_timeline_clips(
+            list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all())
+        )
+        reordered = apply_sort_clips(session, project.id, ordered, req.sort_by or "asset_order")
+        _repack_timeline_starts(session, new_rev.id, ordered_clips=reordered)
+        _sync_clip_linked_overlays(session, new_rev.id, project)
+
     elif req.action == "reorder_clip" and req.clip_id and req.direction:
         target_clip_id = clip_id_map.get(req.clip_id, req.clip_id)
-        ordered = sorted(
-            session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all(),
-            key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+        ordered = order_timeline_clips(
+            list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all())
         )
         idx = next((i for i, c in enumerate(ordered) if c.id == target_clip_id), -1)
         if idx < 0:
@@ -1161,7 +1195,7 @@ def apply_timeline_edit(session: Session, project: Project, req: TimelineEditReq
 
     session.commit()
     session.refresh(new_rev)
-    return new_rev
+    return new_rev, clip_id_map, selected_clip_id
 
 
 def undo_revision(session: Session, project: Project) -> TimelineRevision:

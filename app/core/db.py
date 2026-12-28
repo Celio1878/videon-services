@@ -60,6 +60,8 @@ _MEDIAASSET_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("rotation_deg", "INTEGER NOT NULL DEFAULT 0"),
     ("is_hdr", "BOOLEAN NOT NULL DEFAULT 0"),
     ("is_vfr", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("order_index", "INTEGER NOT NULL DEFAULT 0"),
+    ("recorded_at_ms", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -67,6 +69,7 @@ _TIMELINECLIP_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("speed", "FLOAT NOT NULL DEFAULT 1.0"),
     ("transition_type", "VARCHAR NOT NULL DEFAULT 'cut'"),
     ("label", "VARCHAR NOT NULL DEFAULT ''"),
+    ("order_index", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -98,6 +101,7 @@ def init_db(engine: Engine) -> None:
 
     if engine.dialect.name == "sqlite":
         with engine.begin() as conn:
+            added_cols: set[tuple[str, str]] = set()
             for table_name, columns in (
                 ("mediaasset", _MEDIAASSET_MIGRATION_COLUMNS),
                 ("timelineclip", _TIMELINECLIP_MIGRATION_COLUMNS),
@@ -111,6 +115,30 @@ def init_db(engine: Engine) -> None:
                 for col_name, col_def in columns:
                     if col_name not in existing_cols:
                         conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
+                        added_cols.add((table_name, col_name))
+            if ("mediaasset", "order_index") in added_cols:
+                conn.execute(
+                    text(
+                        "WITH ranked AS ("
+                        "SELECT rowid AS rid, "
+                        "ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY created_at, rowid) - 1 AS rn "
+                        "FROM mediaasset) "
+                        "UPDATE mediaasset SET order_index = "
+                        "(SELECT rn FROM ranked WHERE ranked.rid = mediaasset.rowid)"
+                    )
+                )
+            if ("timelineclip", "order_index") in added_cols:
+                conn.execute(
+                    text(
+                        "WITH ranked AS ("
+                        "SELECT rowid AS rid, "
+                        "ROW_NUMBER() OVER (PARTITION BY revision_id "
+                        "ORDER BY timeline_start_ms, source_in_ms, rowid) - 1 AS rn "
+                        "FROM timelineclip) "
+                        "UPDATE timelineclip SET order_index = "
+                        "(SELECT rn FROM ranked WHERE ranked.rid = timelineclip.rowid)"
+                    )
+                )
 
 
 def check_db_integrity(engine: Engine) -> tuple[bool, str]:
