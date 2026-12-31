@@ -48,19 +48,19 @@ VideOn Services follows a strict **Functions-Over-Classes** standard enforced au
 | Package | Responsibility |
 | :--- | :--- |
 | `app/main.py` | Functional `create_app()` FastAPI factory, dependency wiring, middleware stack, `/health`, `/health/ready`. |
-| `app/api/router.py` | All **59 REST endpoints + 1 WebSocket (`/ws/jobs`)** across projects, media explorer, ingest, AI director, timeline EDL, workout set deck, Shorts, post-prod, thumbnails, exports, and jobs. |
-| `app/core/` | `config.py` (`Settings`), `db.py` (SQLite WAL + additive migrations), `languages.py` (7-language registry & workout phase titles), `logging.py`, `middleware.py`, `resilience.py`, `security.py`. |
+| `app/api/` | Modular routers (`router.py`, `asset_order_routes.py`, `thumbnail_backdrop_routes.py`, `thumbnail_candidate_routes.py`, `thumbnail_copy_routes.py`, `thumbnail_preview_route.py`, `thumbnail_regen_route.py`) exposing all **59 REST paths (66 operations) + 1 WebSocket (`/ws/jobs`)** across projects, asset reordering, media explorer, ingest, AI director, timeline EDL, workout set deck, Shorts, post-prod, 7-language Thumbnails Studio, exports, and jobs. |
+| `app/core/` | `config.py` (`Settings`), `db.py` (SQLite WAL + additive migrations), `ordering.py` (natural filename sort `1, 2, 10`, `recorded_at_ms`, deterministic sorters), `languages.py` (7-language registry & workout phase titles), `logging.py`, `middleware.py`, `resilience.py`, `security.py`. |
 | `app/models/` | `schema.py` (16 `SQLModel` tables) and `dto.py` (Pydantic v2 request/response contracts). |
 | `app/ingest/` | `explorer.py` (Quick Places, bounded deep search, `shell=False` native OS picker, cached `320px` browse thumbnails), `scanner.py` (read-only ffprobe + `.MOV` HDR/VFR/Display Matrix), `sync.py` (NumPy FFT audio sync), `proxy.py` (720p proxies, waveforms, LRU scratch cache), `runner.py` (sanitized FFmpeg/FFprobe runner). |
 | `app/stt/` | `provider.py` (`faster-whisper` INT8 + Silero VAD + FFmpeg `silencedetect` fallback across 7 languages). |
 | `app/vision/` | `analyzer.py` (OpenCV YuNet/Haar + HSV scene cuts + `WorkoutVisionTuning` heuristics with word-token matching + EMA crop smoother). |
-| `app/llm/` | `ollama.py` (Host Ollama Director, CLIP vision workout classification, batched 25-cue translation, thumbnail copywriting). |
+| `app/llm/` | `ollama.py` (Host Ollama Director, CLIP vision workout classification, batched 25-cue translation, thumbnail copywriting), plus `thumbnail_anchors.py`, `thumbnail_copy.py`, and `thumbnail_templates.py` (language-anchored copy ideas with English-leak auto-repair). |
 | `app/recipes/` | `registry.py` (canonical 8-recipe `RECIPE_REGISTRY`) and `director.py` (archetype rough-cut assembly, workout phases, captions, Shorts ranking). |
-| `app/timeline/` | `edl.py` (immutable `TimelineRevision` undo/redo, surgical cut carve/restore, clip-linked overlay sync, batch workout phase updates, merge/split/duplicate/insert/renumber). |
+| `app/timeline/` | `edl.py` (immutable `TimelineRevision` undo/redo, surgical cut carve/restore, clip-linked overlay sync, batch workout phase updates, merge/split/duplicate/insert/renumber) and `ordering.py` (atomic `reorder_clips`, `sort_clips`, revision-safe `clip_id_map`/`selected_clip_id`). |
 | `app/graphics/` | `renderer.py` (phase-colored Athletic Workout HUD Cards, SVG/PNG cards, ASS subtitles) and `typography.py` (CJK-safe `NotoSansCJK` wrapping). |
 | `app/color/` & `app/audio/` | 8 bundled `.cube` LUTs, HDR→SDR tonemapping, EBU R128 `-14 LUFS`, `afftdn`/`adeclick`, music `30 Hz` HPF (`zero afftdn`), chained `atempo`, universal BGM ducking. |
 | `app/tts/` | Local ADR/dubbing router (`Kokoro-82M` + standalone MIT `Piper` binary for `de` & CPU fallback), model readiness/download CLI, cue-synced dub mixing (`replace_voice`, `voiceover_duck`, `multi_track`). |
-| `app/extras/` | `enhancers.py` (optional SR/RIFE/Matting/ADR behind VRAM barrier) and `thumbnails.py` (7 platforms × 8 styles × Smart Keyframe Picker). |
+| `app/extras/` | `enhancers.py` (optional SR/RIFE/Matting/ADR behind VRAM barrier) and modular `app/extras/thumbnail/` package (8 style renderers, pixel-fit typography, layout controls, 7-language localization, stateless WebP live preview, reusable AI backdrops with anti-text Diffusers sanitization, multi-clip keyframes, non-clobbering per-language filenames, `set-primary` export preservation). |
 | `app/render/` | `compiler.py` (pure validated `shell=False` FFmpeg CLI builders for `1080p60`, `1440p60`, `9:16`, `libvidstab`, and Linux `DNxHR`). |
 | `app/export/` | `nle.py` (OpenTimelineIO `.otio`, DaVinci Resolve `.fcpxml`, Kdenlive `.mlt`, SHA-256 delivery manifests). |
 | `app/jobs/` | `vram.py` (serialized `< 6.8 GB` GPU stage manager + lazy `clear_torch_cache()`) and `queue.py` (SQLite durable job queue + WebSocket event bus). |
@@ -79,6 +79,7 @@ VideOn Services follows a strict **Functions-Over-Classes** standard enforced au
 - `0005_multilingual_pipeline` — 7-language JSON columns (`target_languages_json`, `director_metadata_json`, `translations_json`).
 - `0006_clip_linked_overlays_and_labels` — `TimelineClip.label` and `OverlayElement.{clip_id, clip_offset_ms, auto_number}`.
 - `0007_saved_folders` — Persistent `SavedFolder` (`media` / `export` user-authorized roots).
+- `0008_media_and_clip_ordering` — `MediaAsset.order_index`, `MediaAsset.recorded_at_ms`, and `TimelineClip.order_index` with additive `init_db` backfill for deterministic ordering across ingest, EDL, and exports.
 
 ---
 
