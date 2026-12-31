@@ -57,7 +57,8 @@ async def _run_abort_and_edit_cycles(base_url: str, pid: str, aid: str, clip_id:
 
             async with client.stream("GET", proxy_url, headers={"Range": f"bytes={offset}-"}) as stream:
                 assert stream.status_code == 206
-                assert stream.headers["cache-control"] == "no-store"
+                assert stream.headers["cache-control"] == "private, no-cache"
+                assert stream.headers["x-content-type-options"] == "nosniff"
                 assert stream.headers["content-range"] == f"bytes {offset}-{expected_end}/{_PROXY_SIZE}"
                 chunk_iter = stream.aiter_bytes(chunk_size=16 * 1024)
                 first = await anext(chunk_iter)

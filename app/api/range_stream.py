@@ -1,9 +1,10 @@
-"""Bounded, non-caching RFC 7233 byte-range proxy streamer preventing Chromium cache/socket deadlocks."""
+"""Bounded, Firefox/Chromium-safe RFC 7233 byte-range proxy streamer."""
 
 from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator
+from email.utils import formatdate
 from pathlib import Path
 
 import anyio
@@ -15,11 +16,7 @@ _READ_CHUNK_BYTES = 64 * 1024
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 
-def _parse_single_range(
-    header: str,
-    file_size: int,
-    max_open_chunk_bytes: int,
-) -> tuple[int, int] | str:
+def _parse_single_range(header: str, file_size: int, max_open_chunk_bytes: int) -> tuple[int, int] | str:
     """Return `(start, end)` inclusive, `'invalid'` (400), or `'unsatisfiable'` (416)."""
     match = _RANGE_RE.match(header.strip())
     if not match:
@@ -69,16 +66,19 @@ def _iter_file_range(path: Path, start: int, end: int) -> AsyncIterator[bytes]:
 
 
 def build_bounded_proxy_response(
-    path: Path,
-    request: Request,
-    *,
-    max_open_chunk_bytes: int = DEFAULT_OPEN_RANGE_BYTES,
+    path: Path, request: Request, *, max_open_chunk_bytes: int = DEFAULT_OPEN_RANGE_BYTES
 ) -> Response:
-    """Serve MP4 proxy with `Cache-Control: no-store` and bounded open-ended `206` Range windows."""
+    """Serve MP4 proxy with `private, no-cache`, validators, and bounded open-ended `206` Range windows."""
     stat = path.stat()
     file_size = stat.st_size
     etag = f'"{stat.st_mtime_ns:x}-{file_size:x}"'
-    base_headers = {"Cache-Control": "no-store", "Accept-Ranges": "bytes", "ETag": etag}
+    base_headers = {
+        "Cache-Control": "private, no-cache",
+        "Accept-Ranges": "bytes",
+        "ETag": etag,
+        "Last-Modified": formatdate(stat.st_mtime, usegmt=True),
+        "X-Content-Type-Options": "nosniff",
+    }
     range_header = request.headers.get("range")
     is_head = request.method.upper() == "HEAD"
 

@@ -28,7 +28,8 @@ def test_proxy_head_range_suffix_and_empty_guard(client: TestClient, tmp_setting
 
     rh = client.head(f"/api/media/{aid}/proxy")
     assert rh.status_code == 200 and rh.headers["accept-ranges"] == "bytes"
-    assert "etag" in rh.headers and rh.headers["cache-control"] == "no-store"
+    assert "etag" in rh.headers and rh.headers["cache-control"] == "private, no-cache"
+    assert "last-modified" in rh.headers and rh.headers["x-content-type-options"] == "nosniff"
     assert client.get(f"/api/media/{aid}/proxy", headers={"Range": "bytes=0-3"}).content == b"0123"
     rs = client.get(f"/api/media/{aid}/proxy", headers={"Range": "bytes=-4"})
     assert rs.status_code == 206 and rs.content == b"CDEF"
@@ -41,7 +42,8 @@ def test_proxy_head_range_suffix_and_empty_guard(client: TestClient, tmp_setting
     assert r_open.status_code == 206
     assert int(r_open.headers["content-length"]) == 4 * 1024 * 1024
     assert r_open.headers["content-range"] == f"bytes 0-{4 * 1024 * 1024 - 1}/{5 * 1024 * 1024}"
-    assert r_open.headers["cache-control"] == "no-store"
+    assert r_open.headers["cache-control"] == "private, no-cache"
+    assert "last-modified" in r_open.headers and r_open.headers["x-content-type-options"] == "nosniff"
     assert len(r_open.content) == 4 * 1024 * 1024
 
     proxy_file.write_bytes(b"")
