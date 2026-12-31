@@ -4868,6 +4868,7 @@
     },
     "/api/media/{media_id}/proxy": {
       "get": {
+        "description": "Serve seekable 720p proxy via Starlette FileResponse (GET/HEAD, Range, ETag, If-Range).",
         "operationId": "stream_proxy_api_media__media_id__proxy_get",
         "parameters": [
           {
@@ -5430,6 +5431,67 @@
         ]
       }
     },
+    "/api/projects/{project_id}/assets/{asset_id}/thumbnail": {
+      "get": {
+        "description": "Stable asset-keyed thumbnail endpoint unaffected by timeline revision clip UUID churn.",
+        "operationId": "get_asset_thumbnail_api_projects__project_id__assets__asset_id__thumbnail_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "title": "Asset Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "at_ms",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "At Ms",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Asset Thumbnail",
+        "tags": [
+          "timeline"
+        ]
+      }
+    },
     "/api/projects/{project_id}/clips/{clip_id}/identify": {
       "post": {
         "operationId": "identify_single_clip_api_projects__project_id__clips__clip_id__identify_post",
@@ -5981,6 +6043,32 @@
             "schema": {
               "title": "Project Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Force",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "asset_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Asset Id"
             }
           }
         ],

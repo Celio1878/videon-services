@@ -8,17 +8,16 @@ import secrets
 import shutil
 import tempfile
 from collections import Counter
-from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response, StreamingResponse
-from PIL import Image as _PILImage
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response
 from sqlmodel import Session, select
 
 from app.api.asset_order_routes import asset_order_router
+from app.api.media_stream_routes import media_stream_router, render_asset_thumbnail_response
 from app.api.thumbnail_backdrop_routes import thumbnail_backdrop_router
 from app.api.thumbnail_candidate_routes import thumbnail_candidate_router
 from app.api.thumbnail_copy_routes import thumbnail_copy_router
@@ -159,6 +158,7 @@ from app.timeline.edl import (
 
 router = APIRouter()
 router.include_router(asset_order_router)
+router.include_router(media_stream_router)
 router.include_router(thumbnail_candidate_router)
 router.include_router(thumbnail_copy_router)
 router.include_router(thumbnail_backdrop_router)
@@ -171,6 +171,11 @@ _SUPPORTED_MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".m4v", ".qt", ".webm", ".wav",
 
 def _asset_to_dto(session: Session, a: MediaAsset) -> MediaAssetResponse:
     audio_count = len(list(session.exec(select(AudioStream).where(AudioStream.media_asset_id == a.id)).all()))
+    valid_proxy = (
+        a.proxy_path
+        if (a.proxy_path and Path(a.proxy_path).is_file() and Path(a.proxy_path).stat().st_size > 0)
+        else None
+    )
     return MediaAssetResponse(
         id=a.id,
         project_id=a.project_id,
@@ -191,22 +196,10 @@ def _asset_to_dto(session: Session, a: MediaAsset) -> MediaAssetResponse:
         sync_offset_ms=a.sync_offset_ms,
         order_index=int(getattr(a, "order_index", 0)),
         recorded_at_ms=int(getattr(a, "recorded_at_ms", 0)),
-        proxy_path=a.proxy_path,
+        proxy_path=valid_proxy,
         waveform_path=a.waveform_path,
         audio_tracks=audio_count,
     )
-
-
-def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 65536) -> Iterator[bytes]:
-    with path.open("rb") as fh:
-        fh.seek(start)
-        remaining = end - start + 1
-        while remaining > 0:
-            chunk = fh.read(min(chunk_size, remaining))
-            if not chunk:
-                break
-            remaining -= len(chunk)
-            yield chunk
 
 
 def _default_postprod_json(archetype: str) -> str:
@@ -884,7 +877,12 @@ async def sync_audio_tracks(project_id: str, payload: SyncRequest, request: Requ
 
 
 @router.post("/api/projects/{project_id}/proxies", response_model=list[MediaAssetResponse], tags=["ingest"])
-async def build_proxies(project_id: str, request: Request) -> list[MediaAssetResponse]:
+async def build_proxies(
+    project_id: str,
+    request: Request,
+    force: bool = Query(default=False),
+    asset_id: str | None = Query(default=None),
+) -> list[MediaAssetResponse]:
     cache_mgr: ScratchCacheHandle = request.app.state.scratch_cache
     with Session(request.app.state.engine) as session:
         assets = order_project_assets(
@@ -892,12 +890,16 @@ async def build_proxies(project_id: str, request: Request) -> list[MediaAssetRes
         )
         if not assets:
             raise HTTPException(status_code=404, detail="No media assets found for project")
-        for a in assets:
+        targets = [a for a in assets if a.id == asset_id] if asset_id else assets
+        if asset_id and not targets:
+            raise HTTPException(status_code=404, detail="Media asset not found in project")
+        for a in targets:
             await generate_scrub_proxy_and_waveform(
                 session,
                 asset=a,
                 cache_mgr=cache_mgr,
                 runner=request.app.state.media_runner,
+                force=force,
             )
             session.refresh(a)
         return [_asset_to_dto(session, a) for a in assets]
@@ -914,43 +916,6 @@ async def get_waveform(media_id: str, request: Request) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="Waveform file missing")
         parsed: dict[str, Any] = json.loads(p.read_text(encoding="utf-8"))
         return parsed
-
-
-@router.get("/api/media/{media_id}/proxy", tags=["ingest"])
-async def stream_proxy(media_id: str, request: Request) -> Response:
-    with Session(request.app.state.engine) as session:
-        asset = session.get(MediaAsset, media_id)
-        if not asset or not asset.proxy_path:
-            raise HTTPException(status_code=404, detail="Proxy not generated")
-        p = Path(asset.proxy_path)
-        if not p.exists():
-            raise HTTPException(status_code=404, detail="Proxy file missing")
-        total = p.stat().st_size
-        range_hdr = request.headers.get("range")
-        if range_hdr and range_hdr.startswith("bytes="):
-            spec = range_hdr.replace("bytes=", "", 1).split("-", 1)
-            start = int(spec[0]) if spec[0] else 0
-            end = int(spec[1]) if len(spec) > 1 and spec[1] else max(0, total - 1)
-            end = min(end, max(0, total - 1))
-            if start > end or start >= total:
-                return Response(status_code=416, headers={"Content-Range": f"bytes */{total}"})
-            length = end - start + 1
-            return StreamingResponse(
-                _iter_file_range(p, start, end),
-                status_code=206,
-                media_type="video/mp4",
-                headers={
-                    "Content-Range": f"bytes {start}-{end}/{total}",
-                    "Accept-Ranges": "bytes",
-                    "Content-Length": str(length),
-                },
-            )
-        return StreamingResponse(
-            _iter_file_range(p, 0, max(0, total - 1)) if total > 0 else iter([b""]),
-            status_code=200,
-            media_type="video/mp4",
-            headers={"Accept-Ranges": "bytes", "Content-Length": str(total)},
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -1583,8 +1548,6 @@ async def timeline_undo(project_id: str, request: Request) -> dict[str, Any]:
 
 @router.get("/api/projects/{project_id}/clips/{clip_id}/thumbnail", tags=["timeline"])
 async def get_clip_thumbnail(project_id: str, clip_id: str, request: Request) -> FileResponse:
-    settings = request.app.state.settings
-    runner = request.app.state.media_runner
     with Session(request.app.state.engine) as session:
         proj = session.get(Project, project_id)
         if not proj:
@@ -1596,29 +1559,13 @@ async def get_clip_thumbnail(project_id: str, clip_id: str, request: Request) ->
         if not asset or asset.project_id != project_id:
             raise HTTPException(status_code=404, detail="Media asset not found")
         mid_ms = (max(0, clip.source_in_ms) + max(0, clip.source_out_ms)) // 2
-        src_path = Path(asset.source_path)
-        is_hdr = bool(getattr(asset, "is_hdr", False))
-        aid = asset.id
-
-    thumb_dir = (settings.scratch_dir / "clip_thumbs" / project_id).resolve()
-    thumb_dir.mkdir(parents=True, exist_ok=True)
-    target = (thumb_dir / f"{aid}_{mid_ms}.jpg").resolve()
-    if not target.is_relative_to(thumb_dir):
-        raise HTTPException(status_code=403, detail="Invalid clip thumbnail path")
-    if not target.is_file():
-        extracted: Path | None = None
-        if runner.capabilities().ffmpeg_available and src_path.is_file():
-            extracted = await extract_video_frame_for_thumbnail(
-                src_path,
-                target,
-                runner,
-                timestamp_sec=max(0.05, mid_ms / 1000.0),
-                is_hdr=is_hdr,
-            )
-        if extracted is None or not target.is_file():
-            placeholder = _PILImage.new("RGB", (320, 180), (15, 23, 42))
-            placeholder.save(target, format="JPEG", quality=80)
-    return FileResponse(path=target, media_type="image/jpeg")
+        return await render_asset_thumbnail_response(
+            request.app.state.settings,
+            request.app.state.media_runner,
+            project_id=project_id,
+            asset=asset,
+            at_ms=mid_ms,
+        )
 
 
 @router.post("/api/projects/{project_id}/clips/{clip_id}/identify", tags=["timeline"])

@@ -540,8 +540,7 @@ def _clone_revision_with_maps(
     project.active_revision_id = new_rev.id
     project.redo_stack_json = "[]"
     session.add(project)
-    session.commit()
-    session.refresh(new_rev)
+    session.flush()
     return new_rev, clip_id_map, cut_id_map, overlay_id_map
 
 
@@ -630,6 +629,34 @@ def apply_timeline_edit_with_meta(
         source_rev_id=project.active_revision_id,
         summary=f"Edit: {req.action}",
     )
+    try:
+        selected_clip_id = _execute_timeline_edit_action(
+            session,
+            project=project,
+            new_rev=new_rev,
+            clip_id_map=clip_id_map,
+            cut_id_map=cut_id_map,
+            overlay_id_map=overlay_id_map,
+            req=req,
+        )
+    except Exception:
+        session.rollback()
+        raise
+    session.commit()
+    session.refresh(new_rev)
+    return new_rev, clip_id_map, selected_clip_id
+
+
+def _execute_timeline_edit_action(
+    session: Session,
+    *,
+    project: Project,
+    new_rev: TimelineRevision,
+    clip_id_map: dict[str, str],
+    cut_id_map: dict[str, str],
+    overlay_id_map: dict[str, str],
+    req: TimelineEditRequest,
+) -> str | None:
     selected_clip_id: str | None = clip_id_map.get(req.clip_id, req.clip_id) if req.clip_id else None
 
     if req.action in ("delete_words", "restore_words"):
@@ -717,7 +744,9 @@ def apply_timeline_edit_with_meta(
         target_clip.label = (req.clip_label or "").strip()[:100]
         session.add(target_clip)
 
-    elif req.action == "split_clip" and req.clip_id and req.split_at_ms is not None:
+    elif req.action == "split_clip":
+        if not req.clip_id or req.split_at_ms is None:
+            raise ValueError("split_clip requires clip_id and split_at_ms")
         target_clip_id = clip_id_map.get(req.clip_id, req.clip_id)
         target_clip = session.get(TimelineClip, target_clip_id)
         if not target_clip or target_clip.revision_id != new_rev.id:
@@ -737,8 +766,8 @@ def apply_timeline_edit_with_meta(
             zoom_center_y=target_clip.zoom_center_y,
             pip_corner=target_clip.pip_corner,
             speed=target_clip.speed,
-            transition_type=target_clip.transition_type,
-            crossfade_ms=target_clip.crossfade_ms,
+            transition_type="cut",
+            crossfade_ms=0,
             label=target_clip.label,
             enabled=target_clip.enabled,
         )
@@ -754,30 +783,54 @@ def apply_timeline_edit_with_meta(
         ordered.insert(idx + 1, right_clip)
         _repack_timeline_starts(session, new_rev.id, ordered_clips=ordered)
 
-        if project.archetype in ("gym-workout", "maintenance"):
-            src_ov = session.exec(
-                select(OverlayElement).where(
-                    OverlayElement.revision_id == new_rev.id,
-                    OverlayElement.clip_id == target_clip.id,
+        src_ov = session.exec(
+            select(OverlayElement).where(
+                OverlayElement.revision_id == new_rev.id,
+                OverlayElement.clip_id == target_clip.id,
+            )
+        ).first()
+        if src_ov is not None and project.archetype == "gym-workout":
+            p_obj = _parse_payload(src_ov)
+            raw_split_w = p_obj.get("workout")
+            w_obj: dict[str, Any] = raw_split_w if isinstance(raw_split_w, dict) else {}
+            new_ov = _create_linked_workout_overlay(
+                session,
+                rev_id=new_rev.id,
+                project=project,
+                clip=right_clip,
+                exercise=str(w_obj.get("exercise") or right_clip.label or "Exercise"),
+                phase=str(w_obj.get("phase") or "working_set"),
+                weight=str(w_obj.get("weight") or ""),
+                reps=str(w_obj.get("reps") or ""),
+                rpe=str(w_obj.get("rpe") or ""),
+                is_pr=bool(w_obj.get("is_pr", False)),
+                ai_source="manual",
+            )
+            src_tr = _parse_tr_map(src_ov)
+            if src_tr:
+                merged_tr = _parse_tr_map(new_ov)
+                for lang_key, entry in src_tr.items():
+                    if isinstance(entry, dict) and entry.get("body"):
+                        merged_entry = dict(merged_tr.get(lang_key) or {})
+                        merged_entry["body"] = entry["body"]
+                        merged_tr[lang_key] = merged_entry
+                new_ov.translations_json = json.dumps(merged_tr, ensure_ascii=False)
+                session.add(new_ov)
+        elif src_ov is not None and project.archetype == "maintenance":
+            session.add(
+                OverlayElement(
+                    revision_id=new_rev.id,
+                    kind=src_ov.kind,
+                    start_ms=right_clip.timeline_start_ms + (src_ov.clip_offset_ms or 300),
+                    end_ms=right_clip.timeline_start_ms + 3800,
+                    title=src_ov.title,
+                    payload_json=src_ov.payload_json,
+                    translations_json=getattr(src_ov, "translations_json", "{}") or "{}",
+                    clip_id=right_clip.id,
+                    clip_offset_ms=getattr(src_ov, "clip_offset_ms", 300),
+                    auto_number=bool(getattr(src_ov, "auto_number", True)),
                 )
-            ).first()
-            if src_ov is not None:
-                p_obj = _parse_payload(src_ov)
-                raw_split_w = p_obj.get("workout")
-                w_obj: dict[str, Any] = raw_split_w if isinstance(raw_split_w, dict) else {}
-                _create_linked_workout_overlay(
-                    session,
-                    rev_id=new_rev.id,
-                    project=project,
-                    clip=right_clip,
-                    exercise=str(w_obj.get("exercise") or right_clip.label or "Exercise"),
-                    phase=str(w_obj.get("phase") or "working_set"),
-                    weight=str(w_obj.get("weight") or ""),
-                    reps=str(w_obj.get("reps") or ""),
-                    rpe=str(w_obj.get("rpe") or ""),
-                    is_pr=bool(w_obj.get("is_pr", False)),
-                    ai_source="manual",
-                )
+            )
         _sync_clip_linked_overlays(session, new_rev.id, project)
 
     elif req.action == "trim_clip" and req.clip_id:
@@ -812,9 +865,8 @@ def apply_timeline_edit_with_meta(
             or (req.workout_meta.exercise.strip() if req.workout_meta and req.workout_meta.exercise.strip() else "")
             or sanitize_workout_exercise_stem(Path(asset.source_path).stem, phase, _primary_overlay_lang(project))
         )[:100]
-        ordered = sorted(
-            session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all(),
-            key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+        ordered = order_timeline_clips(
+            list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all())
         )
         new_clip = TimelineClip(
             revision_id=new_rev.id,
@@ -863,9 +915,8 @@ def apply_timeline_edit_with_meta(
         src_clip = session.get(TimelineClip, src_clip_id)
         if not src_clip or src_clip.revision_id != new_rev.id:
             raise ValueError(f"Clip not found: {req.clip_id}")
-        ordered = sorted(
-            session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all(),
-            key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+        ordered = order_timeline_clips(
+            list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all())
         )
         spd = max(0.5, min(4.0, float(req.speed if req.speed is not None else src_clip.speed)))
         dup_label = f"{src_clip.label} ({spd:g}x)"[:100] if abs(spd - src_clip.speed) >= 0.01 else src_clip.label
@@ -921,9 +972,8 @@ def apply_timeline_edit_with_meta(
 
     elif req.action == "merge_clips" and req.clip_id:
         first_id = clip_id_map.get(req.clip_id, req.clip_id)
-        ordered = sorted(
-            session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all(),
-            key=lambda c: (c.timeline_start_ms, c.source_in_ms, c.id),
+        ordered = order_timeline_clips(
+            list(session.exec(select(TimelineClip).where(TimelineClip.revision_id == new_rev.id)).all())
         )
         idx = next((i for i, c in enumerate(ordered) if c.id == first_id), -1)
         if idx < 0:
@@ -1193,9 +1243,7 @@ def apply_timeline_edit_with_meta(
             raise ValueError(f"Overlay not found: {req.overlay_id}")
         session.delete(target_ov)
 
-    session.commit()
-    session.refresh(new_rev)
-    return new_rev, clip_id_map, selected_clip_id
+    return selected_clip_id
 
 
 def undo_revision(session: Session, project: Project) -> TimelineRevision:

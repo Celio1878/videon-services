@@ -7,6 +7,7 @@ import math
 import struct
 import wave
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from app.core.languages import SUPPORTED_LANGUAGE_CODES, normalize_language_code
@@ -105,6 +106,10 @@ def create_fake_media_runner(
         commands.append(args)
         if run_ffmpeg_fn is not None:
             return await run_ffmpeg_fn(args)
+        if args and args[-1].endswith(".mp4"):
+            out_path = Path(args[-1])
+            if out_path.parent.exists():
+                out_path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
         return MediaRunResult(returncode=0, stdout="", stderr="ok")
 
     return MediaRunnerHandle(

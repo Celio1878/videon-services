@@ -162,7 +162,7 @@ def create_app(
         allow_origin_regex=cfg.cors_origin_regex or None,
         allow_credentials=False,
         allow_private_network=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "X-Request-ID", "X-VideOn-Device", "Range"],
         expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "X-Request-ID"],
     )

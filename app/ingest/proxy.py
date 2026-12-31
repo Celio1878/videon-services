@@ -93,7 +93,16 @@ def prune_scratch_lru(
     entries = list(
         session.exec(select(ScratchCacheEntry).order_by(ScratchCacheEntry.last_accessed_at.asc())).all()  # type: ignore[attr-defined]
     )
-    total = sum(e.size_bytes for e in entries)
+    browse_dir = (scratch_dir / "browse_thumbs").resolve()
+    browse_thumbs = (
+        sorted(
+            (t for t in browse_dir.iterdir() if t.is_file()),
+            key=lambda t: t.stat().st_mtime,
+        )
+        if browse_dir.is_dir()
+        else []
+    )
+    total = sum(e.size_bytes for e in entries) + sum(t.stat().st_size for t in browse_thumbs)
     evicted = 0
     for entry in entries:
         if total <= limit:
@@ -101,16 +110,19 @@ def prune_scratch_lru(
         p = Path(entry.file_path).resolve()
         if p.is_relative_to(scratch_dir) and p.exists():
             p.unlink()
+        asset = session.get(MediaAsset, entry.media_asset_id)
+        if asset is not None:
+            if entry.artifact_kind == "proxy_720p" and asset.proxy_path == entry.file_path:
+                asset.proxy_path = None
+                session.add(asset)
+            elif entry.artifact_kind == "waveform_json" and asset.waveform_path == entry.file_path:
+                asset.waveform_path = None
+                session.add(asset)
         total -= entry.size_bytes
         session.delete(entry)
         evicted += 1
-    browse_dir = (scratch_dir / "browse_thumbs").resolve()
-    if total > limit and browse_dir.is_dir():
-        thumbs = sorted(
-            (t for t in browse_dir.iterdir() if t.is_file()),
-            key=lambda t: t.stat().st_mtime,
-        )
-        for t_path in thumbs:
+    if total > limit:
+        for t_path in browse_thumbs:
             if total <= limit:
                 break
             sz = t_path.stat().st_size
@@ -204,15 +216,35 @@ async def generate_scrub_proxy_and_waveform(
     asset: MediaAsset,
     cache_mgr: ScratchCacheHandle,
     runner: MediaRunner,
+    force: bool = False,
 ) -> tuple[Path, Path]:
-    """Generate a seekable 720p H.264 scrub proxy (`-g 15`) and waveform JSON in scratch cache."""
+    """Generate a seekable 720p H.264 scrub proxy (`-g 15`) atomically and waveform JSON in scratch cache."""
     caps = runner.capabilities()
     vcodec = "h264_nvenc" if caps.h264_nvenc else "libx264"
     proxy_path = cache_mgr.scratch_dir / f"{asset.id}_720p.mp4"
+    tmp_proxy = cache_mgr.scratch_dir / f"{asset.id}_720p.tmp.mp4"
     waveform_path = cache_mgr.scratch_dir / f"{asset.id}_peaks.json"
 
     has_audio = bool(session.exec(select(AudioStream).where(AudioStream.media_asset_id == asset.id)).first())
     is_audio_only = asset.width <= 0 or asset.height <= 0 or asset.role == "bgm"
+
+    if (
+        not force
+        and not is_audio_only
+        and proxy_path.is_file()
+        and proxy_path.stat().st_size > 0
+        and waveform_path.is_file()
+        and waveform_path.stat().st_size > 0
+    ):
+        asset.proxy_path = str(proxy_path)
+        asset.waveform_path = str(waveform_path)
+        session.add(asset)
+        session.commit()
+        cache_mgr.record_artifact(session, media_asset_id=asset.id, artifact_kind="proxy_720p", file_path=proxy_path)
+        cache_mgr.record_artifact(
+            session, media_asset_id=asset.id, artifact_kind="waveform_json", file_path=waveform_path
+        )
+        return proxy_path, waveform_path
 
     if not is_audio_only:
         scale_expr = "scale=-2:720" if asset.width >= asset.height else "scale=720:-2"
@@ -262,11 +294,17 @@ async def generate_scrub_proxy_and_waveform(
             args.extend(["-c:a", "aac", "-b:a", "128k"])
         else:
             args.append("-an")
-        args.extend(["-movflags", "+faststart", str(proxy_path)])
+        args.extend(["-movflags", "+faststart", "-f", "mp4", str(tmp_proxy)])
 
-        await runner.run_ffmpeg(args)
-        if not proxy_path.exists():
-            proxy_path.write_bytes(b"")
+        tmp_proxy.unlink(missing_ok=True)
+        try:
+            await runner.run_ffmpeg(args)
+            if not tmp_proxy.is_file() or tmp_proxy.stat().st_size == 0:
+                raise RuntimeError("FFmpeg failed to produce a valid non-empty scrub proxy")
+            tmp_proxy.replace(proxy_path)
+        except Exception:
+            tmp_proxy.unlink(missing_ok=True)
+            raise
         asset.proxy_path = str(proxy_path)
 
     computed_peaks = await extract_waveform_peaks(asset.source_path, runner) if (has_audio or is_audio_only) else []
