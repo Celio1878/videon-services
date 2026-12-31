@@ -329,6 +329,7 @@ class TimelineEditRequest(BaseModel):
         "toggle_cut",
         "set_zoom",
         "split_clip",
+        "cut_range",
         "trim_clip",
         "reorder_clip",
         "reorder_clips",
@@ -360,6 +361,8 @@ class TimelineEditRequest(BaseModel):
     zoom_center_x: float | None = Field(default=None, ge=0.0, le=1.0)
     zoom_center_y: float | None = Field(default=None, ge=0.0, le=1.0)
     split_at_ms: int | None = Field(default=None, ge=0)
+    cut_start_ms: int | None = Field(default=None, ge=0)
+    cut_end_ms: int | None = Field(default=None, ge=0)
     source_in_ms: int | None = Field(default=None, ge=0)
     source_out_ms: int | None = Field(default=None, ge=0)
     direction: Literal["left", "right"] | None = None

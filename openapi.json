@@ -3607,6 +3607,7 @@
               "toggle_cut",
               "set_zoom",
               "split_clip",
+              "cut_range",
               "trim_clip",
               "reorder_clip",
               "reorder_clips",
@@ -3694,6 +3695,18 @@
             ],
             "title": "Crossfade Ms"
           },
+          "cut_end_ms": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cut End Ms"
+          },
           "cut_id": {
             "anyOf": [
               {
@@ -3704,6 +3717,18 @@
               }
             ],
             "title": "Cut Id"
+          },
+          "cut_start_ms": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cut Start Ms"
           },
           "direction": {
             "anyOf": [
@@ -4868,7 +4893,7 @@
     },
     "/api/media/{media_id}/proxy": {
       "get": {
-        "description": "Serve seekable 720p proxy via Starlette FileResponse (GET/HEAD, Range, ETag, If-Range).",
+        "description": "Strictly read-only seekable 720p proxy with `no-store` and bounded 4 MB open-ended Range chunks.",
         "operationId": "stream_proxy_api_media__media_id__proxy_get",
         "parameters": [
           {

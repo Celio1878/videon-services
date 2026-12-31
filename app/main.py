@@ -148,13 +148,12 @@ def create_app(
     async def _provider_unavailable_handler(_request: Request, exc: Exception) -> JSONResponse:
         return JSONResponse(status_code=503, content={"detail": str(exc), "error_code": "provider_unavailable"})
 
-    # Middleware order (outermost added last):
+    # Pure ASGI middleware order (outermost added last — zero BaseHTTPMiddleware buffering):
     # RequestID -> StrictOrigin -> PrivateNetworkAccess -> CORS -> LanDeviceAuth -> routes
-    application.middleware("http")(
-        create_lan_device_auth_middleware(
-            lan_mode=cfg.lan_mode,
-            get_secret=lambda: cfg.lan_hmac_secret,
-        )
+    application.add_middleware(
+        create_lan_device_auth_middleware,
+        lan_mode=cfg.lan_mode,
+        get_secret=lambda: cfg.lan_hmac_secret,
     )
     application.add_middleware(
         CORSMiddleware,
@@ -166,19 +165,17 @@ def create_app(
         allow_headers=["Content-Type", "X-Request-ID", "X-VideOn-Device", "Range"],
         expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "X-Request-ID"],
     )
-    application.middleware("http")(
-        create_pna_middleware(
-            allowed_origins=cfg.cors_origins,
-            allowed_origin_regex=cfg.cors_origin_regex or None,
-        )
+    application.add_middleware(
+        create_pna_middleware,
+        allowed_origins=cfg.cors_origins,
+        allowed_origin_regex=cfg.cors_origin_regex or None,
     )
-    application.middleware("http")(
-        create_strict_origin_middleware(
-            allowed_origins=cfg.cors_origins,
-            allowed_origin_regex=cfg.cors_origin_regex or None,
-        )
+    application.add_middleware(
+        create_strict_origin_middleware,
+        allowed_origins=cfg.cors_origins,
+        allowed_origin_regex=cfg.cors_origin_regex or None,
     )
-    application.middleware("http")(create_request_id_middleware())
+    application.add_middleware(create_request_id_middleware)
 
     @application.get("/health", response_model=HealthResponse, tags=["system"])
     async def health() -> HealthResponse:

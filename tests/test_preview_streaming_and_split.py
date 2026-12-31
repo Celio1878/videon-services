@@ -28,11 +28,21 @@ def test_proxy_head_range_suffix_and_empty_guard(client: TestClient, tmp_setting
 
     rh = client.head(f"/api/media/{aid}/proxy")
     assert rh.status_code == 200 and rh.headers["accept-ranges"] == "bytes"
-    assert "etag" in rh.headers and "max-age=" in rh.headers["cache-control"]
+    assert "etag" in rh.headers and rh.headers["cache-control"] == "no-store"
     assert client.get(f"/api/media/{aid}/proxy", headers={"Range": "bytes=0-3"}).content == b"0123"
     rs = client.get(f"/api/media/{aid}/proxy", headers={"Range": "bytes=-4"})
     assert rs.status_code == 206 and rs.content == b"CDEF"
+    assert client.get(f"/api/media/{aid}/proxy", headers={"Range": "bytes=999-"}).status_code == 416
     assert client.get(f"/api/media/{aid}/proxy", headers={"Range": "bytes=abc"}).status_code in (400, 416)
+
+    # Open-ended Range requests on large proxies are capped at 4 MiB per response.
+    proxy_file.write_bytes(b"X" * (5 * 1024 * 1024))
+    r_open = client.get(f"/api/media/{aid}/proxy", headers={"Range": "bytes=0-"})
+    assert r_open.status_code == 206
+    assert int(r_open.headers["content-length"]) == 4 * 1024 * 1024
+    assert r_open.headers["content-range"] == f"bytes 0-{4 * 1024 * 1024 - 1}/{5 * 1024 * 1024}"
+    assert r_open.headers["cache-control"] == "no-store"
+    assert len(r_open.content) == 4 * 1024 * 1024
 
     proxy_file.write_bytes(b"")
     assert client.get(f"/api/media/{aid}/proxy").status_code == 404
@@ -91,3 +101,50 @@ def test_failed_split_rolls_back_and_resets_transition(client: TestClient, tmp_s
     after_ok = client.get(f"/api/projects/{pid}/timeline").json()
     assert len(after_ok["clips"]) == len(t_tr["clips"]) + 1
     assert after_ok["clips"][1]["transition_type"] == "cut" and after_ok["clips"][1]["crossfade_ms"] == 0
+
+
+def test_cut_range_middle_edge_rollback_and_undo(client: TestClient, tmp_settings: Settings) -> None:
+    pid, _ = _setup(client, tmp_settings)
+    assert client.post(f"/api/projects/{pid}/direct", json={"archetype": "gym-workout"}).status_code == 200
+    before = client.get(f"/api/projects/{pid}/timeline").json()
+    rev0, c0 = before["revision"]["id"], before["clips"][0]
+    url = f"/api/projects/{pid}/timeline/edit"
+    span = c0["source_out_ms"] - c0["source_in_ms"]
+    cs, ce = c0["source_in_ms"] + span // 3, c0["source_in_ms"] + (2 * span) // 3
+
+    # Invalid bounds roll back revision atomically.
+    bad = {"action": "cut_range", "clip_id": c0["id"], "cut_start_ms": ce, "cut_end_ms": cs}
+    assert client.post(url, json=bad).status_code == 400
+    assert client.get(f"/api/projects/{pid}/timeline").json()["revision"]["id"] == rev0
+
+    # Valid middle cut splits into 2 clips removing [cs, ce] and clones overlay.
+    res = client.post(url, json={"action": "cut_range", "clip_id": c0["id"], "cut_start_ms": cs, "cut_end_ms": ce})
+    assert res.status_code == 200
+    after = client.get(f"/api/projects/{pid}/timeline").json()
+    assert len(after["clips"]) == len(before["clips"]) + 1
+    assert after["clips"][0]["source_out_ms"] == cs
+    assert after["clips"][1]["source_in_ms"] == ce
+    assert after["clips"][1]["transition_type"] == "cut"
+
+    # Undo restores original single clip bounds cleanly.
+    assert client.post(f"/api/projects/{pid}/timeline/undo").status_code == 200
+    undone = client.get(f"/api/projects/{pid}/timeline").json()
+    assert len(undone["clips"]) == len(before["clips"])
+    assert undone["clips"][0]["source_in_ms"] == c0["source_in_ms"]
+    assert undone["clips"][0]["source_out_ms"] == c0["source_out_ms"]
+
+    # Edge cut flush to clip start trims instead of splitting.
+    edge_clip = undone["clips"][0]
+    res_edge = client.post(
+        url,
+        json={
+            "action": "cut_range",
+            "clip_id": edge_clip["id"],
+            "cut_start_ms": edge_clip["source_in_ms"],
+            "cut_end_ms": edge_clip["source_in_ms"] + 1000,
+        },
+    )
+    assert res_edge.status_code == 200
+    trimmed = client.get(f"/api/projects/{pid}/timeline").json()
+    assert len(trimmed["clips"]) == len(before["clips"])
+    assert trimmed["clips"][0]["source_in_ms"] == edge_clip["source_in_ms"] + 1000

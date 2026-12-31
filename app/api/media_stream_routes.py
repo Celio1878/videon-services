@@ -1,19 +1,19 @@
-"""FileResponse proxy streaming and throttled asset-keyed thumbnail routes."""
+"""Bounded non-caching proxy streaming and throttled asset-keyed thumbnail routes."""
 
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from PIL import Image as PILImage
-from sqlmodel import Session, select
+from sqlmodel import Session
 
+from app.api.range_stream import build_bounded_proxy_response
 from app.extras.enhancers import extract_video_frame_for_thumbnail
-from app.models.schema import MediaAsset, Project, ScratchCacheEntry
+from app.models.schema import MediaAsset, Project
 
 media_stream_router = APIRouter()
 _CLIP_THUMB_SEMAPHORE = asyncio.Semaphore(2)
@@ -55,8 +55,8 @@ async def render_asset_thumbnail_response(
 
 @media_stream_router.get("/api/media/{media_id}/proxy", tags=["ingest"])
 @media_stream_router.head("/api/media/{media_id}/proxy", tags=["ingest"], include_in_schema=False)
-async def stream_proxy(media_id: str, request: Request) -> FileResponse:
-    """Serve seekable 720p proxy via Starlette FileResponse (GET/HEAD, Range, ETag, If-Range)."""
+async def stream_proxy(media_id: str, request: Request) -> Response:
+    """Strictly read-only seekable 720p proxy with `no-store` and bounded 4 MB open-ended Range chunks."""
     with Session(request.app.state.engine) as session:
         asset = session.get(MediaAsset, media_id)
         if not asset or not asset.proxy_path:
@@ -64,14 +64,7 @@ async def stream_proxy(media_id: str, request: Request) -> FileResponse:
         p = Path(asset.proxy_path)
         if not p.is_file() or p.stat().st_size == 0:
             raise HTTPException(status_code=404, detail="Proxy missing or empty — rebuild proxy")
-        entry = session.exec(select(ScratchCacheEntry).where(ScratchCacheEntry.file_path == str(p.resolve()))).first()
-        if entry is not None:
-            entry.last_accessed_at = datetime.now(tz=UTC)
-            session.add(entry)
-            session.commit()
-    return FileResponse(
-        path=p, media_type="video/mp4", headers={"Cache-Control": "private, max-age=3600", "Accept-Ranges": "bytes"}
-    )
+    return build_bounded_proxy_response(p, request)
 
 
 @media_stream_router.get("/api/projects/{project_id}/assets/{asset_id}/thumbnail", tags=["timeline"])

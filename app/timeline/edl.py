@@ -28,6 +28,7 @@ from app.models.schema import (
     TimelineRevision,
     TranscriptWord,
 )
+from app.timeline.cut_range import apply_cut_range_edit
 from app.timeline.ordering import apply_reorder_clips, apply_sort_clips
 
 
@@ -832,6 +833,28 @@ def _execute_timeline_edit_action(
                 )
             )
         _sync_clip_linked_overlays(session, new_rev.id, project)
+
+    elif req.action == "cut_range":
+        if not req.clip_id:
+            raise ValueError("cut_range requires clip_id")
+        target_clip_id = clip_id_map.get(req.clip_id, req.clip_id)
+        target_clip = session.get(TimelineClip, target_clip_id)
+        if not target_clip or target_clip.revision_id != new_rev.id:
+            raise ValueError(f"Clip not found: {req.clip_id}")
+        apply_cut_range_edit(
+            session,
+            rev_id=new_rev.id,
+            project=project,
+            target_clip=target_clip,
+            cut_start_ms=req.cut_start_ms,
+            cut_end_ms=req.cut_end_ms,
+            order_clips=order_timeline_clips,
+            repack_starts=_repack_timeline_starts,
+            sync_overlays=_sync_clip_linked_overlays,
+            parse_payload=_parse_payload,
+            parse_tr_map=_parse_tr_map,
+            create_workout_overlay=_create_linked_workout_overlay,
+        )
 
     elif req.action == "trim_clip" and req.clip_id:
         target_clip_id = clip_id_map.get(req.clip_id, req.clip_id)
