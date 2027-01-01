@@ -9,7 +9,7 @@ __pycache__/
 .ruff_cache/
 .hypothesis/
 data/
-models/
+/models/
 *.db
 *.db-shm
 *.db-wal
