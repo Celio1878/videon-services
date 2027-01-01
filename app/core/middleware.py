@@ -106,12 +106,7 @@ def create_lan_device_auth_middleware(
             await app(scope, receive, send)
             return
         path = str(scope.get("path", ""))
-        if (
-            lan_mode
-            and scope.get("method") != "OPTIONS"
-            and path.startswith("/api/")
-            and path not in _LAN_EXEMPT_PATHS
-        ):
+        if lan_mode and scope.get("method") != "OPTIONS" and path.startswith("/api/") and path not in _LAN_EXEMPT_PATHS:
             token = Headers(scope=scope).get("x-videon-device", "")
             secret = get_secret() if callable(get_secret) else str(get_secret)
             if not verify_device_token(token, str(secret)):

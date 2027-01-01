@@ -6,6 +6,7 @@ import re
 from collections.abc import AsyncIterator
 from email.utils import formatdate
 from pathlib import Path
+from typing import Literal
 
 import anyio
 from fastapi import Request
@@ -16,7 +17,9 @@ _READ_CHUNK_BYTES = 64 * 1024
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 
-def _parse_single_range(header: str, file_size: int, max_open_chunk_bytes: int) -> tuple[int, int] | str:
+def _parse_single_range(
+    header: str, file_size: int, max_open_chunk_bytes: int
+) -> tuple[int, int] | Literal["invalid", "unsatisfiable"]:
     """Return `(start, end)` inclusive, `'invalid'` (400), or `'unsatisfiable'` (416)."""
     match = _RANGE_RE.match(header.strip())
     if not match:

@@ -17,11 +17,7 @@ _CREATION_TAG_KEYS = ("creation_time", "com.apple.quicktime.creationdate")
 
 def natural_sort_key(text: str) -> tuple[tuple[int, int | str], ...]:
     """Build numeric-aware case-insensitive key so clip_2 sorts before clip_10."""
-    return tuple(
-        (0, int(tok)) if tok.isdigit() else (1, tok)
-        for tok in _SPLIT_RE.split(text.casefold())
-        if tok
-    )
+    return tuple((0, int(tok)) if tok.isdigit() else (1, tok) for tok in _SPLIT_RE.split(text.casefold()) if tok)
 
 
 def sort_explorer_files(
