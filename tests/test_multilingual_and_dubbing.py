@@ -82,9 +82,14 @@ def test_uv_lock_excludes_deepfilterlib_and_download_verifies_voices(
     piper_bin.parent.mkdir(parents=True, exist_ok=True)
     piper_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     monkeypatch.setattr(tts_models, "download_piper_binary", lambda _target: piper_bin)
-    import huggingface_hub
+    import sys
+    import types
 
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **_kwargs: str(tmp_path))
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        types.SimpleNamespace(snapshot_download=lambda **_kwargs: str(tmp_path)),
+    )
 
     s = Settings(
         data_dir=tmp_path,
