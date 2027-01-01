@@ -7,6 +7,7 @@ on:
   pull_request:
     branches: [main, develop]
     paths: ["infra/terraform/**"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,6 +28,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
       - run: terraform fmt -check
       - run: terraform init -backend=false
       - run: terraform validate

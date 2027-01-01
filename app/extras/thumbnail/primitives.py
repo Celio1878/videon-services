@@ -89,8 +89,18 @@ def draw_corner_brackets(
 
 
 def draw_pill_badge(
-    draw: ImageDraw.ImageDraw, x: int, y: int, text: str, font: Any, *, bg: RGBA, fg: RGBA,
-    px: int = 18, py: int = 10, r: int = 10, dot: RGBA | None = None,
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    text: str,
+    font: Any,
+    *,
+    bg: RGBA,
+    fg: RGBA,
+    px: int = 18,
+    py: int = 10,
+    r: int = 10,
+    dot: RGBA | None = None,
 ) -> tuple[int, int]:
     bb = draw.textbbox((0, 0), text, font=font)
     tw, th = max(1, int(bb[2] - bb[0])), max(1, int(bb[3] - bb[1]))
@@ -107,8 +117,19 @@ def draw_pill_badge(
 
 
 def draw_aligned_lines(
-    draw: ImageDraw.ImageDraw, lines: list[str], font: Any, *, left_x: int, box_w: int, y: int, lh: int,
-    align: str, fill: RGBA, stroke: int = 0, shadow: int = 0, shadow_fill: RGBA = (0, 0, 0, 200),
+    draw: ImageDraw.ImageDraw,
+    lines: list[str],
+    font: Any,
+    *,
+    left_x: int,
+    box_w: int,
+    y: int,
+    lh: int,
+    align: str,
+    fill: RGBA,
+    stroke: int = 0,
+    shadow: int = 0,
+    shadow_fill: RGBA = (0, 0, 0, 200),
 ) -> int:
     cy = y
     for line in lines:

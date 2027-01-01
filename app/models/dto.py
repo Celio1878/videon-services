@@ -541,7 +541,7 @@ class ThumbnailPresetsResponse(BaseModel):
     backends: list[ThumbnailBackendInfo]
 
 
-from app.models.thumbnail_dto import ThumbnailCopyPayload
+from app.models.thumbnail_dto import ThumbnailCopyPayload  # noqa: E402
 
 
 class ThumbnailCandidateItem(BaseModel):

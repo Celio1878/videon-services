@@ -115,9 +115,14 @@ module = [
     "soundfile.*",
     "diffusers.*",
     "accelerate.*",
+    "huggingface_hub.*",
     "torch.*",
     "slowapi.*",
     "segno.*",
     "PIL.*",
 ]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["app.extras.thumbnails"]
+warn_unused_ignores = false

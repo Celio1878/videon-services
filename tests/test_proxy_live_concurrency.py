@@ -77,7 +77,10 @@ async def _run_abort_and_edit_cycles(base_url: str, pid: str, aid: str, clip_id:
                     cs = target["source_in_ms"] + span // 3
                     ce = target["source_in_ms"] + (2 * span) // 3
                     edit_payload = {
-                        "action": "cut_range", "clip_id": target["id"], "cut_start_ms": cs, "cut_end_ms": ce
+                        "action": "cut_range",
+                        "clip_id": target["id"],
+                        "cut_start_ms": cs,
+                        "cut_end_ms": ce,
                     }
 
             if edit_payload is not None:
